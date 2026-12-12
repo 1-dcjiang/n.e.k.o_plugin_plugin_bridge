@@ -23,7 +23,11 @@
   返回里 `ok` 只看整轮有没有被 stop 截断，具体哪几步失败了看 `failed_steps`。
 - **超时收口**：单步 `timeout` 上限 60s（宿主跨插件调用的硬限制），超过会被夹到 60 并给一条校验告警；
   整轮预算是 600s（`run_flow` 这个入口自己声明的超时，不声明就会被宿主的默认 10s 掐断），
-  各步 `timeout` 之和超过它时加载期给告警，请把流程拆短。
+  各步 `timeout` 之和超过它时加载期给告警，请把流程拆短。整轮有一个 deadline：每一步只能分到
+  剩余预算，剩余耗尽后未跑的步骤标 `skipped`（`skipped_reason = "deadline"`）；被上层取消时，
+  已跑步骤会落成一份带 `cancelled` 的部分报告，仍可凭 `run_id` 读回，不会取消即丢。
+- **参数校验**：`args` 里每个键按流程默认值的类型校验（bool / int / float / str / list / object），
+  类型不符直接报参数错误；`each` 展开的条目数有上限（`MAX_EACH_ITEMS`，默认 200），超出该步判失败。
 
 ## 不能做什么（刻意的边界）
 
@@ -48,6 +52,9 @@
 对象直接丢掉，声明 `flows` / `steps` 反而会让模型看不到流程 id 和步骤配置。
 
 `run_flow` 每次运行都会把报告按 `run_id` 留在内存里（保留最近 10 次，插件重启清空）。
+报告**按当前角色隔离**：角色名只从宿主入口上下文取（不读模型入参），不同角色的报告互不可见，
+`get_run_report` 找不到时也不回显其他角色的 `run_id`；上下文缺角色名时 `run_flow` 直接拒绝执行，
+不回填一个 unknown 桶让两个角色互相串记录。
 返回给宿主的是**有界视图**：每条记录只保留元数据，输出换成 `out_chars` / `out_text`（片段）/
 `out_next`（下一段的 `output_offset`），完整报告只留在缓存里按段取——宿主的控制通道上限约
 4.7MB，超了整份回复会被换成 `RESULT_TOO_LARGE`。不请求输出时返回与摘要里都只放 `preview`。
@@ -98,7 +105,8 @@ params = { text = "{{steps.fetch.out.text}}" }
 | `TEMPLATE_UNRESOLVED` | 模板引用取不到值，或引用了一个失败步骤的输出 |
 | `STEP_NOT_FOUND` | `describe_flow` / `get_run_report` 的 `step` 不在流程（或这次运行）里；`details.available` 列出步骤 id |
 | `STEP_FAILED` | 某步的 `call_entry` 失败，或对方返回了错误；`details.entry` 是那一步的入口 |
-| `REPORT_NOT_FOUND` | `get_run_report` 的 `run_id` 不在缓存里（超了 10 次或插件重启过）；`details.kept` 列出还在的 |
+| `REPORT_NOT_FOUND` | `get_run_report` 的 `run_id` 不在当前角色缓存里（超了 10 次、插件重启过，或属于别的角色）；`details.kept` 只列当前角色还在的 |
+| `CONTEXT_MISSING` | 入口上下文缺少角色名等必要信息；拒绝落桶，不回填 unknown 占位 |
 
 流程跑失败时 `run_flow` 返回 `Err`，`details` 里是完整报告（哪步成功、哪步跳过、耗时），不会只剩一句错误消息；
 失败消息以 `[run_id=xxx]` 开头——宿主会从头截断过长的消息，放在正文后面会被截掉；
@@ -110,6 +118,9 @@ params = { text = "{{steps.fetch.out.text}}" }
 不要求链上每个插件都先被批准同一项能力。桥自己只声明 `system.fs:read`（读自己的 `flows.toml`），
 不读记忆、不读对话、不推消息；目标 entry 用到的能力由目标插件自己声明。
 
+角色上下文（`current_lanlan`）由宿主在入口执行 scope 内注入；桥只在自己的报告缓存上按角色分桶，
+不替目标插件转发角色——目标插件能否看到当前角色，取决于宿主分发那次调用时的上下文，不在桥的控制范围内。
+
 ## 测试
 
 ```bash
@@ -118,8 +129,9 @@ pytest tests/ -q
 
 用例覆盖：模板解析（含失败步骤不可读）、流程表校验（拼错字段 / 前向引用 / 超时越界 /
 别名冲突 / 未声明参数 / 未闭合模板）、执行语义（顺序、参数绑定、stop/continue、一对多、
-有界视图）、摘要分页与预算（预览渲染、续读游标、长标题下保留完整步骤 ID），以及 manifest /
-八语言 i18n / 示例流程表一致性。
+有界视图、each 条数上限、参数类型校验、取消时部分报告、单步输出截断）、摘要分页与预算
+（预览渲染、续读游标、长标题下保留完整步骤 ID），入口层（角色隔离、报告淘汰、`exists` 解包与
+缓存、缺角色名拒绝、整数归一化），以及 manifest / 八语言 i18n 键覆盖 / 示例流程表一致性。
 
 测试在本体仓库环境内执行（`plugin.sdk.plugin` 可导入），不需要启动宿主调用链。
 

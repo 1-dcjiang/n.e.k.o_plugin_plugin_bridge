@@ -17,13 +17,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
 
 from plugin.sdk.plugin import Err, NekoPluginBase, Ok, SdkError, lifecycle, neko_plugin, plugin_entry, tr
 
-from .bridge.errors import BridgeError, FlowNotFound, StepFailed
+from .bridge.errors import BridgeError, ContextMissing, FlowNotFound, StepFailed
 from .bridge.flows import TOTAL_TIMEOUT, Flow, FlowBook, load_flows_file
 from .bridge.runner import FlowRunner, bounded_report
 from .bridge.summary import DEFAULT_PAGE, flow_summary, flows_summary, report_summary, run_summary
@@ -44,9 +45,11 @@ class PluginBridgePlugin(NekoPluginBase):
 
     def __init__(self, ctx):
         super().__init__(ctx)
-        self._cache: tuple[str, float, FlowBook] | None = None
-        # run_id -> 这次运行的完整报告（含每步输出）。用 dict 保序，超过上限丢最旧的。
-        self._reports: dict[str, dict[str, Any]] = {}
+        self._cache: tuple[str, int, int, FlowBook] | None = None
+        # 角色桶：归一化角色名 -> run_id -> 这次运行的完整报告；不同角色互不可见。
+        self._reports: dict[str, dict[str, dict[str, Any]]] = {}
+        # plugins.exists 结果按 plugin_id 缓存：同一次 list 里跨流程去重，不重复 RPC。
+        self._present_cache: dict[str, bool | None] = {}
 
     @lifecycle(id="startup")
     async def on_startup(self, **_):
@@ -54,8 +57,9 @@ class PluginBridgePlugin(NekoPluginBase):
         return Ok({"status": "running"})
 
     @lifecycle(id="shutdown")
-    def on_shutdown(self, **_):
-        self._kept_reports().clear()
+    async def on_shutdown(self, **_):
+        self._reports.clear()
+        self._present_cache.clear()
         self._cache = None
         self.logger.info("PluginBridge shutdown")
         return Ok({"status": "shutdown"})
@@ -76,14 +80,16 @@ class PluginBridgePlugin(NekoPluginBase):
         if not path.is_file():
             return FlowBook(flows={}, source=str(path), exists=False)
         try:
-            mtime = path.stat().st_mtime
+            stat = path.stat()
+            mtime_ns = stat.st_mtime_ns
+            size = stat.st_size
         except OSError:
-            mtime = 0.0
+            mtime_ns, size = 0, 0
         cached = self._cache
-        if cached is not None and cached[0] == str(path) and cached[1] == mtime:
-            return cached[2]
+        if cached is not None and cached[0] == str(path) and cached[1] == mtime_ns and cached[2] == size:
+            return cached[3]
         book = load_flows_file(path)
-        self._cache = (str(path), mtime, book)
+        self._cache = (str(path), mtime_ns, size, book)
         self._log("info", f"loaded {len(book.flows)} flow(s) from {path.name} (user={is_user})")
         return book
 
@@ -124,6 +130,8 @@ class PluginBridgePlugin(NekoPluginBase):
         llm_result_fields=["summary"],
     )
     async def list_flows(self, offset: int = 0, limit: int = DEFAULT_PAGE, **_):
+        offset = self._as_int(offset, 0)
+        limit = self._as_int(limit, DEFAULT_PAGE)
         try:
             book = self._book()
         except BridgeError as exc:
@@ -201,6 +209,9 @@ class PluginBridgePlugin(NekoPluginBase):
         param_offset: int = 0,
         **_,
     ):
+        offset = self._as_int(offset, 0)
+        limit = self._as_int(limit, DEFAULT_PAGE)
+        param_offset = self._as_int(param_offset, 0)
         try:
             flow, book = self._flow(flow_id)
             payload = flow.to_public()
@@ -253,17 +264,36 @@ class PluginBridgePlugin(NekoPluginBase):
         except BridgeError as exc:
             return _error_result(exc)
 
+        # 报告按角色落桶：角色名只从宿主入口上下文取，不读模型入参；
+        # 上下文缺角色名时拒绝执行，不回填 unknown 桶让两个角色互相串记录。
+        lanlan = self._raw_host_lanlan()
+        if lanlan is None:
+            return _error_result(
+                ContextMissing(
+                    "当前上下文缺少角色名，无法执行流程",
+                    details={"flow": flow.id},
+                )
+            )
+
         runner = FlowRunner(self._call_entry, log=self._log)
         try:
             # 内部一律按「带输出」跑：报告要留给 get_run_report 读回，
             # 不传输出的那一份只在返回前裁掉，不然重跑一次才能看到结果。
             report = await runner.run(flow, args, include_outputs=True)
+        except asyncio.CancelledError:
+            # 被取消时先把已跑部分存进当前角色桶再重抛，避免取消即丢、连 run_id 都没有。
+            partial = runner.partial
+            if partial is not None:
+                run_id = uuid.uuid4().hex[:12]
+                partial["run_id"] = run_id
+                self._remember_report(run_id, partial, lanlan)
+            raise
         except BridgeError as exc:
             return _error_result(exc)
 
         run_id = uuid.uuid4().hex[:12]
         report["run_id"] = run_id
-        self._remember_report(run_id, report)
+        self._remember_report(run_id, report, lanlan)
 
         # 返回给调用方的永远是有界视图：三步骤各 2MiB 的完整报告塞不进宿主的
         # 4.7MB 控制通道，超了整份回复会被换成 RESULT_TOO_LARGE，等于什么都读不到。
@@ -286,15 +316,39 @@ class PluginBridgePlugin(NekoPluginBase):
             )
         )
 
-    def _kept_reports(self) -> dict[str, dict[str, Any]]:
-        # 实例可能是宿主重建出来的（或测试里 object.__new__ 出来的），按需建表。
-        return self.__dict__.setdefault("_reports", {})
+    def _raw_host_lanlan(self) -> str | None:
+        """取宿主入口上下文注入的角色名；上下文未知返回 ``None``（不回填占位）。
 
-    def _remember_report(self, run_id: str, report: dict[str, Any]) -> None:
-        reports = self._kept_reports()
+        角色名由宿主在入口执行 scope 内注入（``current_lanlan``），不读模型入参，
+        避免两个角色都自填 "user" 而串记录。
+        """
+        host_ctx = getattr(self, "_host_ctx", None) or self.ctx
+        raw = getattr(host_ctx, "current_lanlan", None)
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if raw:
+                return raw
+        return None
+
+    @staticmethod
+    def _lanlan_key(name: str) -> str:
+        return name.strip().lower()
+
+    def _bucket(self, lanlan: str) -> dict[str, dict[str, Any]]:
+        return self._reports.setdefault(self._lanlan_key(lanlan), {})
+
+    def _remember_report(self, run_id: str, report: dict[str, Any], lanlan: str) -> None:
+        reports = self._bucket(lanlan)
         reports[run_id] = report
         while len(reports) > MAX_KEPT_REPORTS:
             reports.pop(next(iter(reports)))
+
+    @staticmethod
+    def _as_int(value: Any, default: int) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
 
     # ------------------------------------------------------------------ 读回
     @plugin_entry(
@@ -335,14 +389,19 @@ class PluginBridgePlugin(NekoPluginBase):
         include_outputs: bool = True,
         **_,
     ):
+        offset = self._as_int(offset, 0)
+        limit = self._as_int(limit, 3)
+        output_offset = self._as_int(output_offset, 0)
         wanted = (run_id or "").strip()
-        reports = self._kept_reports()
+        # 只在当前角色的桶里找；缺角色名时桶为空，绝不回显其他角色的 run_id。
+        lanlan = self._raw_host_lanlan()
+        reports = self._bucket(lanlan) if lanlan else {}
         report = reports.get(wanted)
         if report is None:
             return Err(
                 SdkError(
                     f"没有 {wanted!r} 这次运行的报告；只保留最近 {MAX_KEPT_REPORTS} 次"
-                    + ("（插件重启后清空）" if not reports else f"，现有：{list(reports)}"),
+                    + ("（插件重启后清空）" if not reports else ""),
                     code="REPORT_NOT_FOUND",
                     details={"run_id": wanted, "kept": list(reports)},
                 )
@@ -381,17 +440,24 @@ class PluginBridgePlugin(NekoPluginBase):
         return result.value
 
     async def _plugin_present(self, plugin_id: str) -> bool | None:
+        if plugin_id in self._present_cache:
+            return self._present_cache[plugin_id]
         try:
             got = await self.plugins.exists(plugin_id)
-        except Exception as exc:  # noqa: BLE001 - 查询失败不该让整个列表挂掉
-            self._log("warning", f"plugins.exists({plugin_id}) failed: {exc}")
+        except Exception:  # noqa: BLE001 - 查询失败不该让整个列表挂掉
+            # 日志只记插件 id，不回显异常正文（可能带他人数据）。
+            self._log("warning", f"plugins.exists({plugin_id}) 查询失败")
+            self._present_cache[plugin_id] = None
             return None
         # exists() 返回的是 Result，不是 bool：直接把 Result 当真值会让每个插件
         # 都显示成「已安装」，所以这里必须解包。
         if isinstance(got, Err):
-            self._log("warning", f"plugins.exists({plugin_id}) 查询失败：{got.error}")
+            self._log("warning", f"plugins.exists({plugin_id}) 查询失败")
+            self._present_cache[plugin_id] = None
             return None
-        return bool(got.value)
+        value = bool(got.value)
+        self._present_cache[plugin_id] = value
+        return value
 
     def _log(self, level: str, message: str) -> None:
         try:

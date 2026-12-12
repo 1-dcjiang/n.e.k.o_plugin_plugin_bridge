@@ -1,0 +1,173 @@
+"""入口层端到端测试：角色隔离、报告淘汰、exists 解包、输入归一化。
+
+runner 的执行语义在 ``test_runner.py``；这里直接走插件入口方法（run_flow /
+get_run_report / _plugin_present），用带 ``current_lanlan`` 的 fake 上下文，
+不复用只塞字段的裸 object。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from plugin.plugins.plugin_bridge import PluginBridgePlugin
+from plugin.plugins.plugin_bridge.bridge import flows, runner
+from plugin.plugins.plugin_bridge.bridge.errors import ContextMissing
+from plugin.sdk.plugin import Err, Ok, SdkError
+
+FLOW_TEXT = """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+"""
+
+
+class _Logger:
+    def debug(self, *args: Any) -> None:
+        pass
+
+    def info(self, *args: Any) -> None:
+        pass
+
+    def warning(self, *args: Any) -> None:
+        pass
+
+    def error(self, *args: Any) -> None:
+        pass
+
+
+class _Ctx:
+    def __init__(self, current_lanlan: str | None) -> None:
+        self.current_lanlan = current_lanlan
+
+
+class _FakePlugins:
+    """内存版 plugins 门面：exists / call_entry 都返回 Result。"""
+
+    def __init__(self) -> None:
+        self.exists_calls: list[str] = []
+        self.call_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def exists(self, plugin_id: str) -> Any:
+        self.exists_calls.append(plugin_id)
+        return Ok(True)
+
+    async def call_entry(self, ref: str, params: dict[str, Any], timeout: float = 10.0) -> Any:
+        self.call_calls.append((ref, dict(params)))
+        return Ok({"echo": params})
+
+
+def _plugin(lanlan: str | None, plugins: _FakePlugins | None = None) -> PluginBridgePlugin:
+    plugin = PluginBridgePlugin.__new__(PluginBridgePlugin)
+    plugin.ctx = _Ctx(lanlan)
+    plugin._reports = {}
+    plugin._present_cache = {}
+    plugin._cache = None
+    plugin.plugins = plugins or _FakePlugins()
+    plugin.logger = _Logger()
+    return plugin
+
+
+def _book() -> flows.FlowBook:
+    return flows.load_flows(FLOW_TEXT, source="flows.toml")
+
+
+def _patch_flow(plugin: PluginBridgePlugin) -> flows.Flow:
+    book = _book()
+    flow = next(iter(book.flows.values()))
+    plugin._flow = lambda flow_id: (flow, book)  # type: ignore[method-assign]
+    return flow
+
+
+def test_run_flow_then_read_back_same_role() -> None:
+    plugin = _plugin("lanlan_A")
+    _patch_flow(plugin)
+
+    result = asyncio.run(plugin.run_flow(flow_id="demo", include_outputs=True))
+    assert isinstance(result, Ok), result
+    visible = result.value
+    run_id = visible["run_id"]
+    assert run_id
+
+    read = asyncio.run(plugin.get_run_report(run_id=run_id))
+    assert isinstance(read, Ok), read
+    assert read.value["flow"] == "demo"
+
+
+def test_report_isolated_by_role() -> None:
+    plugin = _plugin("lanlan_A")
+    _patch_flow(plugin)
+
+    run_a = asyncio.run(plugin.run_flow(flow_id="demo"))
+    assert isinstance(run_a, Ok)
+    run_id_a = run_a.value["run_id"]
+
+    # 换成 B 角色：A 的报告不可见，错误里也不能回显 A 的 run_id。
+    plugin.ctx = _Ctx("lanlan_B")
+    run_b = asyncio.run(plugin.run_flow(flow_id="demo"))
+    assert isinstance(run_b, Ok)
+    run_id_b = run_b.value["run_id"]
+
+    read_a = asyncio.run(plugin.get_run_report(run_id=run_id_a))
+    assert isinstance(read_a, Err)
+    assert read_a.error.code == "REPORT_NOT_FOUND"
+    assert read_a.error.details["kept"] == [run_id_b]
+    assert run_id_a not in read_a.error.details["kept"]
+
+    read_b = asyncio.run(plugin.get_run_report(run_id=run_id_b))
+    assert isinstance(read_b, Ok)
+
+
+def test_run_flow_without_role_rejected() -> None:
+    plugin = _plugin(None)
+    _patch_flow(plugin)
+
+    result = asyncio.run(plugin.run_flow(flow_id="demo"))
+    assert isinstance(result, Err)
+    assert result.error.code == "CONTEXT_MISSING"
+    # 缺角色名不落任何桶。
+    assert plugin._reports == {}
+
+
+def test_plugin_present_unwraps_result_and_caches() -> None:
+    plugins = _FakePlugins()
+    plugin = _plugin("lanlan_A", plugins)
+
+    first = asyncio.run(plugin._plugin_present("src"))
+    assert first is True
+    # 第二次命中缓存：不再重复 RPC。
+    second = asyncio.run(plugin._plugin_present("src"))
+    assert second is True
+    assert plugins.exists_calls == ["src"]
+
+
+def test_plugin_present_err_is_none() -> None:
+    plugins = _FakePlugins()
+
+    async def _exists(plugin_id: str) -> Any:
+        return Err(SdkError("boom"))
+
+    plugins.exists = _exists  # type: ignore[method-assign]
+    plugin = _plugin("lanlan_A", plugins)
+    assert asyncio.run(plugin._plugin_present("src")) is None
+
+
+def test_oldest_report_evicted() -> None:
+    from plugin.plugins.plugin_bridge import MAX_KEPT_REPORTS
+
+    plugin = _plugin("lanlan_A")
+    for index in range(MAX_KEPT_REPORTS + 1):
+        plugin._remember_report(f"run_{index}", {"flow": "demo", "steps": []}, "lanlan_A")
+    bucket = plugin._bucket("lanlan_A")
+    assert len(bucket) == MAX_KEPT_REPORTS
+    assert "run_0" not in bucket
+    assert f"run_{MAX_KEPT_REPORTS - 1}" in bucket
+
+
+def test_integer_normalization() -> None:
+    plugin = _plugin("lanlan_A")
+    assert plugin._as_int("3", 1) == 3
+    assert plugin._as_int(7, 1) == 7
+    assert plugin._as_int("x", 1) == 1
+    assert plugin._as_int(None, 1) == 1

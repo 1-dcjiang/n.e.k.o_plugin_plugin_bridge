@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -20,13 +21,20 @@ from typing import Any, Awaitable, Callable
 
 from . import templating
 from .errors import BridgeError, FlowArgsError, StepFailed
-from .flows import Flow, Step
+from .flows import TOTAL_TIMEOUT, Flow, Step
 
 #: 宿主 call_entry 的签名：ref、params、timeout。
 CallEntry = Callable[[str, dict[str, Any], float], Awaitable[Any]]
 
 _PREVIEW_LIMIT = 400
 _KEY_LIMIT = 20
+
+#: each 一条流程最多展开多少项：模型传进来的数组不能无限放大调用次数。
+MAX_EACH_ITEMS = 200
+#: 整轮 deadline 预留的缓冲（秒）：留给报告组装 / 返回，避免压到宿主掐断点。
+DEADLINE_GUARD = 5.0
+#: 单步输出在内存里最多保留多少字符；超出截断并标注，完整内容不进缓存。
+MAX_SINGLE_OUTPUT = 256 * 1024
 
 
 class FlowRunner:
@@ -35,6 +43,8 @@ class FlowRunner:
     def __init__(self, call_entry: CallEntry, log: Callable[[str, str], None] | None = None) -> None:
         self._call = call_entry
         self._log = log
+        #: 正常跑完时是完整报告；被取消时是已跑部分组成的报告（带 ``cancelled``）。
+        self.partial: dict[str, Any] | None = None
 
     async def run(
         self,
@@ -48,21 +58,63 @@ class FlowRunner:
 
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         started = time.perf_counter()
+        # 整轮 deadline：从总超时里扣掉组装/返回的缓冲，每一步只能分到剩余预算。
+        deadline = started + max(0.0, TOTAL_TIMEOUT - DEADLINE_GUARD)
         records: list[dict[str, Any]] = []
         fatal: dict[str, Any] | None = None
 
-        for step in flow.steps:
-            if fatal is not None:
-                records.append({"id": step.id, "entry": _entry_field(step), "status": "skipped"})
-                continue
-            record = await self._run_step(step, scope)
-            records.append(record)
-            if record["status"] == "error" and step.on_error == "stop":
-                fatal = record.get("error")
+        try:
+            for step in flow.steps:
+                if fatal is not None:
+                    records.append({"id": step.id, "entry": _entry_field(step), "status": "skipped"})
+                    continue
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    records.append(
+                        {
+                            "id": step.id,
+                            "entry": _entry_field(step),
+                            "status": "skipped",
+                            "skipped_reason": "deadline",
+                        }
+                    )
+                    continue
+                try:
+                    record = await self._run_step(step, scope, remaining)
+                except asyncio.CancelledError:
+                    # 取消发生在某一步：先把这一步记为 cancelled，部分报告里留痕再重抛。
+                    records.append({"id": step.id, "entry": _entry_field(step), "status": "cancelled"})
+                    raise
+                records.append(record)
+                if record["status"] == "error" and step.on_error == "stop":
+                    fatal = record.get("error")
+            report = self._build_report(flow, started_at, started, records, fatal, include_outputs, payload)
+            self.partial = report
+            self._info(f"flow {flow.id} {'ok' if fatal is None else 'failed'} in {report['duration_ms']}ms")
+            return report
+        except asyncio.CancelledError:
+            # 被宿主/上层取消时，先把已跑步骤落成一份部分报告再重抛：
+            # 入口层能据此把结果存进缓存，不至于取消即丢、连 run_id 都没有。
+            self.partial = self._build_report(
+                flow, started_at, started, records, fatal, include_outputs, payload, cancelled=True
+            )
+            raise
 
+    @staticmethod
+    def _build_report(
+        flow: Flow,
+        started_at: str,
+        started: float,
+        records: list[dict[str, Any]],
+        fatal: dict[str, Any] | None,
+        include_outputs: bool,
+        payload: dict[str, Any],
+        *,
+        cancelled: bool = False,
+    ) -> dict[str, Any]:
         report: dict[str, Any] = {
             "flow": flow.id,
-            "ok": fatal is None,
+            "ok": fatal is None and not cancelled,
             "started_at": started_at,
             "duration_ms": int((time.perf_counter() - started) * 1000),
             "args": payload,
@@ -71,9 +123,10 @@ class FlowRunner:
             "failed_steps": [record["id"] for record in records if record["status"] == "error"],
             "steps": [_public_record(record, include_outputs) for record in records],
         }
+        if cancelled:
+            report["cancelled"] = True
         if fatal is not None:
             report["error"] = fatal
-        self._info(f"flow {flow.id} {'ok' if fatal is None else 'failed'} in {report['duration_ms']}ms")
         return report
 
     # ------------------------------------------------------------------ 内部
@@ -95,10 +148,38 @@ class FlowRunner:
                 f"流程 {flow.id!r} 没声明参数 {unknown}；" f"可用的只有 {sorted(flow.defaults)}，新参数要写进 [flows.{flow.id}.args]",
                 details={"flow": flow.id, "unknown": unknown, "accepted": sorted(flow.defaults)},
             )
+        for name, value in supplied.items():
+            self._check_arg_type(flow, name, payload[name], value)
         payload.update(supplied)
         return payload
 
-    async def _run_step(self, step: Step, scope: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _check_arg_type(flow: Flow, name: str, default: Any, value: Any) -> None:
+        """按默认值的类型校验传入参数；默认值为 None 时不限制类型。"""
+        if default is None:
+            return
+        expected = _arg_type_name(default)
+        if isinstance(default, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(default, int):
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        elif isinstance(default, float):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif isinstance(default, str):
+            ok = isinstance(value, str)
+        elif isinstance(default, list):
+            ok = isinstance(value, list)
+        elif isinstance(default, dict):
+            ok = isinstance(value, dict)
+        else:
+            ok = True
+        if not ok:
+            raise FlowArgsError(
+                f"流程 {flow.id!r} 参数 {name!r} 期望 {expected}，" f"拿到 {type(value).__name__}",
+                details={"flow": flow.id, "arg": name, "expected": expected, "got": type(value).__name__},
+            )
+
+    async def _run_step(self, step: Step, scope: dict[str, Any], remaining: float) -> dict[str, Any]:
         started = time.perf_counter()
         record: dict[str, Any] = {
             "id": step.id,
@@ -124,7 +205,7 @@ class FlowRunner:
                         # 不能把后面还没跑的项一起带走。
                         params = templating.render(step.params, local)
                         record["attempts"] += 1
-                        values.append(await self._call_ref(step, step.entries[0], params))
+                        values.append(await self._call_ref(step, step.entries[0], params, remaining))
                         record["completed"] += 1
                     except BridgeError as exc:
                         # 一条失败不影响其余条目：一条条都试过，再把整步判失败，
@@ -142,7 +223,7 @@ class FlowRunner:
                 if not step.multi and len(step.entries) == 1:
                     # 字符串单目标保持原来的错误语义：宿主/上游的报错原样上抛，不再包一层
                     record["attempts"] += 1
-                    out = await self._call_ref(step, step.entries[0], params)
+                    out = await self._call_ref(step, step.entries[0], params, remaining)
                     record["completed"] += 1
                 else:
                     # 数组形态（哪怕只有一个元素）一律返回结果数组，与 docs/flows.md 的约定一致
@@ -151,7 +232,7 @@ class FlowRunner:
                     for ref in step.entries:
                         record["attempts"] += 1
                         try:
-                            values.append(await self._call_ref(step, ref, params))
+                            values.append(await self._call_ref(step, ref, params, remaining))
                             record["completed"] += 1
                         except BridgeError as exc:
                             # 固定多目标：每个目标都调一次，失败的记下来，
@@ -164,8 +245,9 @@ class FlowRunner:
                             details={"step": step.id, "failed_targets": failures},
                         )
                     out = values
-            scope["steps"][step.id] = {"out": out, "ok": True}
-            record["out"] = out
+            truncated = _truncate_output(out)
+            scope["steps"][step.id] = {"out": truncated, "ok": True}
+            record["out"] = truncated
         except BridgeError as exc:
             scope["steps"][step.id] = {"out": None, "ok": False, "error": exc.to_dict()}
             record["status"] = "error"
@@ -180,7 +262,9 @@ class FlowRunner:
             record["error"] = wrapped.to_dict()
         record["duration_ms"] = int((time.perf_counter() - started) * 1000)
         if record["status"] == "error":
-            self._info(f"flow step {step.id} failed: {record['error']['message']}")
+            # 日志只留步骤 id 与错误码，不回显上游错误正文（可能带他人数据）。
+            code = record["error"].get("code") if isinstance(record["error"], dict) else None
+            self._info(f"flow step {step.id} failed: code={code}")
         return record
 
     def _each_items(self, step: Step, scope: dict[str, Any]) -> list[Any]:
@@ -193,17 +277,24 @@ class FlowRunner:
                 f"步骤 {step.id!r} 的 each 取到的不是数组",
                 details={"step": step.id, "expr": expr, "type": type(items).__name__},
             )
+        if len(items) > MAX_EACH_ITEMS:
+            raise StepFailed(
+                f"步骤 {step.id!r} 的 each 有 {len(items)} 项，超过上限 {MAX_EACH_ITEMS}",
+                details={"step": step.id, "count": len(items), "limit": MAX_EACH_ITEMS},
+            )
         return items
 
-    async def _call_ref(self, step: Step, ref: str, params: dict[str, Any]) -> Any:
+    async def _call_ref(self, step: Step, ref: str, params: dict[str, Any], remaining: float) -> Any:
+        # 单步超时夹在整轮剩余预算里，不能让某一步吃掉整轮 deadline。
+        timeout = min(step.timeout, max(0.0, remaining))
         try:
-            return await self._call(ref, params, step.timeout)
+            return await self._call(ref, params, timeout)
         except BridgeError:
             raise
         except Exception as exc:  # noqa: BLE001 - 宿主抛什么都要落到 STEP_FAILED
             raise StepFailed(
                 f"调用 {ref} 失败：{type(exc).__name__}: {exc}",
-                details={"step": step.id, "entry": ref, "timeout": step.timeout},
+                details={"step": step.id, "entry": ref, "timeout": timeout},
             ) from exc
 
     def _info(self, message: str) -> None:
@@ -260,11 +351,33 @@ def _type_name(value: Any) -> str:
         return "null"
     return type(value).__name__
 
-def hide_outputs(report: dict[str, Any]) -> dict[str, Any]:
-    """同一次执行的「不含输出」视图：保留 preview，不把完整 out 交给调用方。"""
-    visible = dict(report)
-    visible["steps"] = [_public_record(record, False) for record in report.get("steps") or []]
-    return visible
+
+def _arg_type_name(default: Any) -> str:
+    if isinstance(default, bool):
+        return "bool"
+    if isinstance(default, int):
+        return "int"
+    if isinstance(default, float):
+        return "float"
+    if isinstance(default, str):
+        return "str"
+    if isinstance(default, list):
+        return "list"
+    if isinstance(default, dict):
+        return "object"
+    return type(default).__name__
+
+
+def _truncate_output(value: Any) -> Any:
+    """单步输出超 ``MAX_SINGLE_OUTPUT`` 字符时截断并标注，完整内容不进缓存。"""
+    if isinstance(value, str):
+        if len(value) <= MAX_SINGLE_OUTPUT:
+            return value
+        return value[:MAX_SINGLE_OUTPUT] + f"…[单步输出已截断，共 {len(value)} 字符]"
+    text = _dump(value)
+    if len(text) <= MAX_SINGLE_OUTPUT:
+        return value
+    return {"_truncated": True, "chars": len(text), "preview": text[:MAX_SINGLE_OUTPUT]}
 
 
 #: 返回给宿主的数据里，单步文本输出最多带多少字符——完整内容留在缓存里，

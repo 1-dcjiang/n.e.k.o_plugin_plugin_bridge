@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def test_plugin_manifest_ids() -> None:
         data = tomllib.load(fh)
     plugin = data["plugin"]
     assert plugin["id"] == "plugin_bridge"
-    assert plugin["version"] == "0.1.0"
+    assert plugin["version"] == "0.1.1"
     assert plugin["entry"] == "plugin.plugins.plugin_bridge:PluginBridgePlugin"
 
 
@@ -42,6 +43,17 @@ def test_i18n_locales_have_equal_keys() -> None:
     for f in files:
         keys = set(json.loads(f.read_text(encoding="utf-8")).keys())
         assert keys == ref, f.name
+
+
+def test_tr_keys_present_in_all_locales() -> None:
+    source = (ROOT / "__init__.py").read_text(encoding="utf-8")
+    referenced = set(re.findall(r'tr\(\s*"([^"]+)"', source))
+    assert referenced, "代码里没有 tr() 引用"
+    files = sorted((ROOT / "i18n").glob("*.json"))
+    for f in files:
+        keys = set(json.loads(f.read_text(encoding="utf-8")).keys())
+        missing = referenced - keys
+        assert not missing, f"{f.name} 缺键 {sorted(missing)}"
 
 
 def test_example_flows_parse_without_warnings() -> None:

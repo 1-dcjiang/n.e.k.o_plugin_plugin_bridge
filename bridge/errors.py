@@ -54,7 +54,14 @@ class StepFailed(BridgeError):
 
     code = "STEP_FAILED"
 
+
 class StepNotFound(BridgeError):
     """``describe_flow`` 里 step 指向的步骤不在这条流程里。"""
 
     code = "STEP_NOT_FOUND"
+
+
+class ContextMissing(BridgeError):
+    """入口上下文缺少角色名等必要信息：拒绝落桶，不回填 unknown 占位。"""
+
+    code = "CONTEXT_MISSING"

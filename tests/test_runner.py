@@ -241,12 +241,103 @@ def test_bounded_report_hides_output_and_keeps_preview() -> None:
     assert record["preview"] == runner.preview({"k": "v"})
 
 
-def test_hide_outputs_strips_full_out() -> None:
-    report = {
-        "flow": "demo",
-        "ok": True,
-        "steps": [{"id": "s1", "entry": "a:x", "status": "ok", "out": {"k": "v"}}],
-    }
-    visible = runner.hide_outputs(report)
-    assert "out" not in visible["steps"][0]
-    assert visible["steps"][0]["preview"]["type"] == "object"
+def test_each_item_count_capped() -> None:
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+items = []
+[[flows.demo.steps]]
+id = "send"
+entry = "a:push"
+each = "{{args.items}}"
+"""
+    )
+    import asyncio
+
+    items = [{"i": i} for i in range(runner.MAX_EACH_ITEMS + 1)]
+    report = asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"items": items}))
+    assert report["ok"] is False
+    first = report["steps"][0]
+    assert first["status"] == "error"
+    assert "超过上限" in first["error"]["message"]
+
+
+def test_arg_type_mismatch_rejected() -> None:
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+limit = 20
+name = "x"
+tags = []
+[[flows.demo.steps]]
+id = "first"
+entry = "a:x"
+"""
+    )
+    import asyncio
+
+    with pytest.raises(FlowArgsError) as exc:
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"limit": "not-a-number"}))
+    assert "期望" in exc.value.message
+
+    with pytest.raises(FlowArgsError):
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"name": 123}))
+
+    with pytest.raises(FlowArgsError):
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"tags": {"k": "v"}}))
+
+
+def test_cancel_leaves_partial_report() -> None:
+    flow = _flow(
+        """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+[[flows.demo.steps]]
+id = "notify"
+entry = "a:push"
+"""
+    )
+    import asyncio
+
+    class _CancelCall:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            self.calls.append(ref)
+            raise asyncio.CancelledError()
+
+    runner_obj = runner.FlowRunner(_CancelCall())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runner_obj.run(flow, None, include_outputs=True))
+    partial = runner_obj.partial
+    assert partial is not None
+    assert partial["cancelled"] is True
+    assert partial["ok"] is False
+    assert [s["id"] for s in partial["steps"]] == ["fetch"]
+    assert partial["steps"][0]["status"] == "cancelled"
+
+
+def test_single_output_truncated() -> None:
+    flow = _flow(
+        """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+"""
+    )
+    import asyncio
+
+    big = "x" * (runner.MAX_SINGLE_OUTPUT + 100)
+    report = asyncio.run(
+        runner.FlowRunner(FakeCall({"src:list": big})).run(flow, None, include_outputs=True)
+    )
+    out = report["steps"][0]["out"]
+    assert isinstance(out, str)
+    assert "单步输出已截断" in out
+    assert len(out) <= runner.MAX_SINGLE_OUTPUT + 40
