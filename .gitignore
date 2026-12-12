@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# 依赖同步产物（由 neko-plugin sync 生成，不入库）
+vendor/
+
+# 插件运行时数据（侧车存储 / 本地库）
+store.db
+*.db
+*.sqlite
+*.sqlite3
+
+# 日志
+*.log
+
+# 编辑器 / 系统
+.idea/
+.DS_Store
+Thumbs.db

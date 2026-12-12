@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "N.E.K.O: check plugin_bridge",
+      "type": "shell",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli check plugin_bridge",
+      "options": {
+        "cwd": "${config:nekoPlugin.repoRoot}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "N.E.K.O: sync plugin_bridge",
+      "type": "shell",
+      "command": "uv run --with pip python -m plugin.neko_plugin_cli.cli sync plugin_bridge --clean",
+      "options": {
+        "cwd": "${config:nekoPlugin.repoRoot}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "N.E.K.O: check -r plugin_bridge",
+      "type": "shell",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli check -r plugin_bridge",
+      "options": {
+        "cwd": "${config:nekoPlugin.repoRoot}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "N.E.K.O: build plugin_bridge",
+      "type": "shell",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli build plugin_bridge",
+      "options": {
+        "cwd": "${config:nekoPlugin.repoRoot}"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
