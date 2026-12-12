@@ -341,3 +341,109 @@ entry = "src:list"
     assert isinstance(out, str)
     assert "单步输出已截断" in out
     assert len(out) <= runner.MAX_SINGLE_OUTPUT + 40
+
+
+def test_deadline_exhaustion_stops_each_remaining_items() -> None:
+    """N1：each 循环每次调用前重算剩余预算；耗尽后剩余项不再调用，报告标未跑完。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+items = []
+[[flows.demo.steps]]
+id = "send"
+entry = "a:push"
+each = "{{args.items}}"
+"""
+    )
+    import asyncio
+
+    class _SlowCall:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            self.calls.append(ref)
+            await asyncio.sleep(0.03)
+            return {"ok": True}
+
+    slow = _SlowCall()
+    runner_obj = runner.FlowRunner(slow, total_timeout=0.05, deadline_guard=0.0)
+    report = asyncio.run(runner_obj.run(flow, {"items": [1, 2, 3]}))
+
+    # 第 3 项在调用前预算已耗尽，不再发请求。
+    assert len(slow.calls) == 2
+    record = report["steps"][0]
+    assert record["completed"] == 2
+    assert record.get("deadline_exhausted") is True
+    assert report["deadline_exceeded"] is True
+    assert report["ok"] is False
+
+
+def test_step_after_deadline_marked_skipped_not_success() -> None:
+    """N2：被整轮 deadline 跳过的步骤记 skipped + reason，整轮 ok=False，不能写成全部成功。"""
+    flow = _flow(
+        """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+[[flows.demo.steps]]
+id = "notify"
+entry = "a:push"
+"""
+    )
+    import asyncio
+
+    class _SlowCall:
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            await asyncio.sleep(0.06)
+            return {"ok": True}
+
+    runner_obj = runner.FlowRunner(_SlowCall(), total_timeout=0.05, deadline_guard=0.0)
+    report = asyncio.run(runner_obj.run(flow, None, include_outputs=True))
+
+    assert report["ok"] is False
+    assert report["deadline_exceeded"] is True
+    second = report["steps"][1]
+    assert second["status"] == "skipped"
+    assert second["skipped_reason"] == "deadline"
+
+
+def test_downstream_gets_full_output_not_truncated_copy() -> None:
+    """N3：截断只作用于报告缓存；下游步骤模板从 scope 取到的是完整未截断值。"""
+    flow = _flow(
+        """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+[[flows.demo.steps]]
+id = "echo"
+entry = "llm:sum"
+params = { text = "{{steps.fetch.out}}" }
+"""
+    )
+    import asyncio
+
+    big = "x" * (runner.MAX_SINGLE_OUTPUT + 100)
+    captured: dict[str, object] = {}
+
+    class _Capture:
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            if ref == "src:list":
+                return big
+            captured["text"] = params["text"]
+            return {"summary": "ok"}
+
+    runner_obj = runner.FlowRunner(_Capture())
+    report = asyncio.run(runner_obj.run(flow, None, include_outputs=True))
+
+    downstream = captured["text"]
+    assert isinstance(downstream, str)
+    assert len(downstream) == len(big)
+    assert "单步输出已截断" not in downstream
+    # 报告缓存里的那份仍是截断版。
+    cached = report["steps"][0]["out"]
+    assert isinstance(cached, str)
+    assert "单步输出已截断" in cached

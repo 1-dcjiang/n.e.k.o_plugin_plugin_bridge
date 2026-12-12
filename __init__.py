@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ PLUGIN_ROOT = Path(__file__).resolve().parent
 
 #: 最近几次运行的报告留在这里，get_run_report 按 run_id 取回；只留最近 10 次，免得吃内存。
 MAX_KEPT_REPORTS = 10
+#: exists 成功结果的缓存时长（秒）：同一次列举内去重，跨列举短窗复用；失败结果不缓存。
+PRESENT_CACHE_TTL = 30.0
 
 _FLOW_ID_DOC = "流程 id，见 list_flows / describe_flow"
 _RUN_ID_DOC = "run_flow 返回的 run_id；用它可以在不重跑流程的前提下读回这次报告"
@@ -48,8 +51,9 @@ class PluginBridgePlugin(NekoPluginBase):
         self._cache: tuple[str, int, int, FlowBook] | None = None
         # 角色桶：归一化角色名 -> run_id -> 这次运行的完整报告；不同角色互不可见。
         self._reports: dict[str, dict[str, dict[str, Any]]] = {}
-        # plugins.exists 结果按 plugin_id 缓存：同一次 list 里跨流程去重，不重复 RPC。
-        self._present_cache: dict[str, bool | None] = {}
+        # plugins.exists 成功结果按 plugin_id 缓存（到期时间戳, 布尔值）：同一次 list 里
+        # 跨流程去重；失败/异常结果不缓存，避免一次瞬时故障把「状态未知」留到插件重启。
+        self._present_cache: dict[str, tuple[float, bool]] = {}
         # 正在执行的 (角色, 流程) 标记：无等待、不排队；已在跑直接返回 FLOW_IN_FLIGHT。
         self._in_flight: set[tuple[str, str]] = set()
 
@@ -410,9 +414,14 @@ class PluginBridgePlugin(NekoPluginBase):
         limit = self._as_int(limit, 3)
         output_offset = self._as_int(output_offset, 0)
         wanted = (run_id or "").strip()
-        # 只在当前角色的桶里找；缺角色名时桶为空，绝不回显其他角色的 run_id。
+        # 只在当前角色的桶里找；缺角色名时与 run_flow 一致拒绝执行，
+        # 绝不落 unknown 桶、也不回显其他角色的 run_id。
         lanlan = self._raw_host_lanlan()
-        reports = self._bucket(lanlan) if lanlan else {}
+        if lanlan is None:
+            return _error_result(
+                ContextMissing("当前上下文缺少角色名，无法读取运行报告", details={})
+            )
+        reports = self._bucket(lanlan)
         report = reports.get(wanted)
         if report is None:
             return Err(
@@ -457,23 +466,22 @@ class PluginBridgePlugin(NekoPluginBase):
         return result.value
 
     async def _plugin_present(self, plugin_id: str) -> bool | None:
-        if plugin_id in self._present_cache:
-            return self._present_cache[plugin_id]
+        cached = self._present_cache.get(plugin_id)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
         try:
             got = await self.plugins.exists(plugin_id)
         except Exception:  # noqa: BLE001 - 查询失败不该让整个列表挂掉
-            # 日志只记插件 id，不回显异常正文（可能带他人数据）。
+            # 日志只记插件 id，不回显异常正文（可能带他人数据）。失败结果不写缓存。
             self._log("warning", f"plugins.exists({plugin_id}) 查询失败")
-            self._present_cache[plugin_id] = None
             return None
         # exists() 返回的是 Result，不是 bool：直接把 Result 当真值会让每个插件
         # 都显示成「已安装」，所以这里必须解包。
         if isinstance(got, Err):
             self._log("warning", f"plugins.exists({plugin_id}) 查询失败")
-            self._present_cache[plugin_id] = None
             return None
         value = bool(got.value)
-        self._present_cache[plugin_id] = value
+        self._present_cache[plugin_id] = (time.monotonic() + PRESENT_CACHE_TTL, value)
         return value
 
     def _log(self, level: str, message: str) -> None:

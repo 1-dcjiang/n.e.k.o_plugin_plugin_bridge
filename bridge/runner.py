@@ -40,9 +40,19 @@ MAX_SINGLE_OUTPUT = 256 * 1024
 class FlowRunner:
     """跑一条 :class:`~bridge.flows.Flow`。"""
 
-    def __init__(self, call_entry: CallEntry, log: Callable[[str, str], None] | None = None) -> None:
+    def __init__(
+        self,
+        call_entry: CallEntry,
+        log: Callable[[str, str], None] | None = None,
+        *,
+        total_timeout: float | None = None,
+        deadline_guard: float | None = None,
+    ) -> None:
         self._call = call_entry
         self._log = log
+        # 整轮预算与组装缓冲留成可注入：测试可压到很小来复现 deadline 耗尽。
+        self._total_timeout = total_timeout if total_timeout is not None else TOTAL_TIMEOUT
+        self._guard = deadline_guard if deadline_guard is not None else DEADLINE_GUARD
         #: 正常跑完时是完整报告；被取消时是已跑部分组成的报告（带 ``cancelled``）。
         self.partial: dict[str, Any] | None = None
 
@@ -59,9 +69,10 @@ class FlowRunner:
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         started = time.perf_counter()
         # 整轮 deadline：从总超时里扣掉组装/返回的缓冲，每一步只能分到剩余预算。
-        deadline = started + max(0.0, TOTAL_TIMEOUT - DEADLINE_GUARD)
+        deadline = started + max(0.0, self._total_timeout - self._guard)
         records: list[dict[str, Any]] = []
         fatal: dict[str, Any] | None = None
+        deadline_exceeded = False
 
         try:
             for step in flow.steps:
@@ -78,17 +89,23 @@ class FlowRunner:
                             "skipped_reason": "deadline",
                         }
                     )
+                    deadline_exceeded = True
                     continue
                 try:
-                    record = await self._run_step(step, scope, remaining)
+                    record = await self._run_step(step, scope, deadline)
                 except asyncio.CancelledError:
                     # 取消发生在某一步：先把这一步记为 cancelled，部分报告里留痕再重抛。
                     records.append({"id": step.id, "entry": _entry_field(step), "status": "cancelled"})
                     raise
                 records.append(record)
+                if record.get("deadline_exhausted"):
+                    deadline_exceeded = True
                 if record["status"] == "error" and step.on_error == "stop":
                     fatal = record.get("error")
-            report = self._build_report(flow, started_at, started, records, fatal, include_outputs, payload)
+            report = self._build_report(
+                flow, started_at, started, records, fatal, include_outputs, payload,
+                deadline_exceeded=deadline_exceeded,
+            )
             self.partial = report
             self._info(f"flow {flow.id} {'ok' if fatal is None else 'failed'} in {report['duration_ms']}ms")
             return report
@@ -96,7 +113,8 @@ class FlowRunner:
             # 被宿主/上层取消时，先把已跑步骤落成一份部分报告再重抛：
             # 入口层能据此把结果存进缓存，不至于取消即丢、连 run_id 都没有。
             self.partial = self._build_report(
-                flow, started_at, started, records, fatal, include_outputs, payload, cancelled=True
+                flow, started_at, started, records, fatal, include_outputs, payload,
+                cancelled=True, deadline_exceeded=deadline_exceeded,
             )
             raise
 
@@ -111,10 +129,12 @@ class FlowRunner:
         payload: dict[str, Any],
         *,
         cancelled: bool = False,
+        deadline_exceeded: bool = False,
     ) -> dict[str, Any]:
         report: dict[str, Any] = {
             "flow": flow.id,
-            "ok": fatal is None and not cancelled,
+            # 被 deadline 砍掉的步骤不能算成功：ok 只代表跑完且没有失败/取消/超时。
+            "ok": fatal is None and not cancelled and not deadline_exceeded,
             "started_at": started_at,
             "duration_ms": int((time.perf_counter() - started) * 1000),
             "args": payload,
@@ -125,6 +145,8 @@ class FlowRunner:
         }
         if cancelled:
             report["cancelled"] = True
+        if deadline_exceeded:
+            report["deadline_exceeded"] = True
         if fatal is not None:
             report["error"] = fatal
         return report
@@ -179,7 +201,7 @@ class FlowRunner:
                 details={"flow": flow.id, "arg": name, "expected": expected, "got": type(value).__name__},
             )
 
-    async def _run_step(self, step: Step, scope: dict[str, Any], remaining: float) -> dict[str, Any]:
+    async def _run_step(self, step: Step, scope: dict[str, Any], deadline: float) -> dict[str, Any]:
         started = time.perf_counter()
         record: dict[str, Any] = {
             "id": step.id,
@@ -191,6 +213,8 @@ class FlowRunner:
             "attempts": 0,
             "completed": 0,
         }
+        # 步骤内部是否耗尽整轮预算：耗尽时剩余项/目标不再调用，由 run 层标记 deadline。
+        deadline_exhausted = False
         try:
             if step.each is not None:
                 items = self._each_items(step, scope)
@@ -198,6 +222,12 @@ class FlowRunner:
                 values: list[Any] = []
                 failures: list[dict[str, Any]] = []
                 for index, item in enumerate(items):
+                    # 每次调用前重算剩余预算：不能拿步骤开头那一次的旧值一直夹超时，
+                    # 否则 each 几十项能把整轮 deadline 吃穿，最后由宿主硬掐断。
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        deadline_exhausted = True
+                        break
                     local = dict(scope)
                     local[step.alias] = item
                     try:
@@ -222,6 +252,7 @@ class FlowRunner:
                 params = templating.render(step.params, scope)
                 if not step.multi and len(step.entries) == 1:
                     # 字符串单目标保持原来的错误语义：宿主/上游的报错原样上抛，不再包一层
+                    remaining = deadline - time.perf_counter()
                     record["attempts"] += 1
                     out = await self._call_ref(step, step.entries[0], params, remaining)
                     record["completed"] += 1
@@ -230,6 +261,10 @@ class FlowRunner:
                     values = []
                     failures = []
                     for ref in step.entries:
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0:
+                            deadline_exhausted = True
+                            break
                         record["attempts"] += 1
                         try:
                             values.append(await self._call_ref(step, ref, params, remaining))
@@ -246,8 +281,12 @@ class FlowRunner:
                         )
                     out = values
             truncated = _truncate_output(out)
-            scope["steps"][step.id] = {"out": truncated, "ok": True}
+            # scope 给下游模板的是完整值：截断只作用于存进报告缓存的那份，
+            # 不能把带「…[已截断]」的半截文本或假对象当真数据交给下一个插件。
+            scope["steps"][step.id] = {"out": out, "ok": True}
             record["out"] = truncated
+            if deadline_exhausted:
+                record["deadline_exhausted"] = True
         except BridgeError as exc:
             scope["steps"][step.id] = {"out": None, "ok": False, "error": exc.to_dict()}
             record["status"] = "error"
@@ -394,6 +433,7 @@ _RECORD_FIELDS = (
     "attempts",
     "completed",
     "preview",
+    "skipped_reason",
 )
 
 #: 一条错误记录在视图里最多留多少字符的 message。

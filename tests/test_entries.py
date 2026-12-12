@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
 from plugin.plugins.plugin_bridge import PluginBridgePlugin
 from plugin.plugins.plugin_bridge.bridge import flows
 from plugin.sdk.plugin import Err, Ok, SdkError
@@ -57,9 +59,17 @@ class _FakePlugins:
         return Ok({"echo": params})
 
 
-def _plugin(lanlan: str | None, plugins: _FakePlugins | None = None) -> PluginBridgePlugin:
+def _plugin(
+    lanlan: str | None,
+    plugins: _FakePlugins | None = None,
+    host_ctx: bool = False,
+) -> PluginBridgePlugin:
     plugin = PluginBridgePlugin.__new__(PluginBridgePlugin)
-    plugin.ctx = _Ctx(lanlan)
+    # 生产路径：基类把原始宿主上下文存 ``_host_ctx``，把包装层存 ``ctx``；
+    # 包装层不暴露 current_lanlan，取值优先走 ``_host_ctx``。host_ctx=False 时只塞 ctx，
+    # 兼容只测 ctx 回退路径的用例。
+    plugin._host_ctx = _Ctx(lanlan) if host_ctx else None
+    plugin.ctx = _Ctx(None) if host_ctx else _Ctx(lanlan)
     plugin._reports = {}
     plugin._present_cache = {}
     plugin._in_flight = set()
@@ -217,3 +227,75 @@ def test_concurrent_run_flow_only_one_runs() -> None:
     assert len(plugins.call_calls) == 1
     # 一轮结束后标记释放，下一轮可以再跑。
     assert plugin._in_flight == set()
+
+
+def test_lanlan_read_from_host_ctx_first() -> None:
+    """N5：生产取值路径优先读 ``_host_ctx``（原始宿主上下文），不是只看包装层 ctx。"""
+    plugin = _plugin("lanlan_A", host_ctx=True)
+    assert plugin._raw_host_lanlan() == "lanlan_A"
+
+
+def test_present_failure_not_cached_on_exception() -> None:
+    """N4：exists 抛异常属于状态未知，不写缓存；再次调用仍走 RPC。"""
+    plugins = _FakePlugins()
+    calls: list[str] = []
+
+    async def _exists(plugin_id: str) -> Any:
+        calls.append(plugin_id)
+        raise RuntimeError("rpc down")
+
+    plugins.exists = _exists  # type: ignore[method-assign]
+    plugin = _plugin("lanlan_A", plugins)
+
+    assert asyncio.run(plugin._plugin_present("src")) is None
+    assert asyncio.run(plugin._plugin_present("src")) is None
+    # 失败结果没进缓存：两次都重新发起 RPC。
+    assert calls == ["src", "src"]
+
+
+def test_present_failure_not_cached_on_err() -> None:
+    """N4：exists 返回 Err 同样不缓存，再次调用仍走 RPC。"""
+    plugins = _FakePlugins()
+    calls: list[str] = []
+
+    async def _exists(plugin_id: str) -> Any:
+        calls.append(plugin_id)
+        return Err(SdkError("boom"))
+
+    plugins.exists = _exists  # type: ignore[method-assign]
+    plugin = _plugin("lanlan_A", plugins)
+
+    assert asyncio.run(plugin._plugin_present("src")) is None
+    assert asyncio.run(plugin._plugin_present("src")) is None
+    assert calls == ["src", "src"]
+
+
+def test_get_report_without_role_rejected() -> None:
+    """N6：缺角色名读报告与 run_flow 一致返回 CONTEXT_MISSING，不落空桶、不回显。"""
+    plugin = _plugin(None)
+    _patch_flow(plugin)
+
+    result = asyncio.run(plugin.get_run_report(run_id="any"))
+    assert isinstance(result, Err)
+    assert result.error.code == "CONTEXT_MISSING"
+    assert plugin._reports == {}
+
+
+def test_run_flow_cancel_stores_partial_report() -> None:
+    """取消时入口层把已跑部分落进当前角色桶，重抛后仍能凭 run_id 读回。"""
+
+    class _CancelPlugins(_FakePlugins):
+        async def call_entry(self, ref: str, params: dict[str, Any], timeout: float = 10.0) -> Any:
+            raise asyncio.CancelledError()
+
+    plugin = _plugin("lanlan_A", _CancelPlugins())
+    _patch_flow(plugin)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(plugin.run_flow(flow_id="demo"))
+
+    bucket = plugin._bucket("lanlan_A")
+    assert len(bucket) == 1
+    partial = next(iter(bucket.values()))
+    assert partial["cancelled"] is True
+    assert partial["run_id"]

@@ -205,6 +205,8 @@ def flow_summary(
 def _head_line(report: dict[str, Any], flow_id: Any, total: int, failed_count: int) -> str:
     """标题只放计数，失败 id 交给明细行——标题太长会先被宿主截掉。"""
     duration = report.get("duration_ms")
+    if report.get("deadline_exceeded"):
+        return f"流程 {flow_id} 未跑完：达到整轮 deadline，剩余步骤跳过，用时 {duration}ms"
     if not report.get("ok"):
         return f"流程 {flow_id} 失败：{failed_count} 步失败，用时 {duration}ms"
     if failed_count:
