@@ -65,3 +65,9 @@ class ContextMissing(BridgeError):
     """入口上下文缺少角色名等必要信息：拒绝落桶，不回填 unknown 占位。"""
 
     code = "CONTEXT_MISSING"
+
+
+class FlowInFlight(BridgeError):
+    """同一 (角色, 流程) 已有一轮在执行：直接返回，不排队、不重复跑。"""
+
+    code = "FLOW_IN_FLIGHT"

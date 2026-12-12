@@ -24,7 +24,7 @@ from typing import Any
 
 from plugin.sdk.plugin import Err, NekoPluginBase, Ok, SdkError, lifecycle, neko_plugin, plugin_entry, tr
 
-from .bridge.errors import BridgeError, ContextMissing, FlowNotFound, StepFailed
+from .bridge.errors import BridgeError, ContextMissing, FlowInFlight, FlowNotFound, StepFailed
 from .bridge.flows import TOTAL_TIMEOUT, Flow, FlowBook, load_flows_file
 from .bridge.runner import FlowRunner, bounded_report
 from .bridge.summary import DEFAULT_PAGE, flow_summary, flows_summary, report_summary, run_summary
@@ -50,6 +50,8 @@ class PluginBridgePlugin(NekoPluginBase):
         self._reports: dict[str, dict[str, dict[str, Any]]] = {}
         # plugins.exists 结果按 plugin_id 缓存：同一次 list 里跨流程去重，不重复 RPC。
         self._present_cache: dict[str, bool | None] = {}
+        # 正在执行的 (角色, 流程) 标记：无等待、不排队；已在跑直接返回 FLOW_IN_FLIGHT。
+        self._in_flight: set[tuple[str, str]] = set()
 
     @lifecycle(id="startup")
     async def on_startup(self, **_):
@@ -60,6 +62,7 @@ class PluginBridgePlugin(NekoPluginBase):
     async def on_shutdown(self, **_):
         self._reports.clear()
         self._present_cache.clear()
+        self._in_flight.clear()
         self._cache = None
         self.logger.info("PluginBridge shutdown")
         return Ok({"status": "shutdown"})
@@ -275,25 +278,39 @@ class PluginBridgePlugin(NekoPluginBase):
                 )
             )
 
-        runner = FlowRunner(self._call_entry, log=self._log)
+        # 同一 (角色, 流程) 同时只跑一轮：重复触发直接返回「正在执行」，
+        # 不排队、不等待，避免带写操作的步骤并发跑两遍造成重复副作用。
+        key = (self._lanlan_key(lanlan), flow.id)
+        if key in self._in_flight:
+            return _error_result(
+                FlowInFlight(
+                    f"流程 {flow.id!r} 正在执行，请勿重复触发",
+                    details={"flow": flow.id},
+                )
+            )
+        self._in_flight.add(key)
         try:
-            # 内部一律按「带输出」跑：报告要留给 get_run_report 读回，
-            # 不传输出的那一份只在返回前裁掉，不然重跑一次才能看到结果。
-            report = await runner.run(flow, args, include_outputs=True)
-        except asyncio.CancelledError:
-            # 被取消时先把已跑部分存进当前角色桶再重抛，避免取消即丢、连 run_id 都没有。
-            partial = runner.partial
-            if partial is not None:
-                run_id = uuid.uuid4().hex[:12]
-                partial["run_id"] = run_id
-                self._remember_report(run_id, partial, lanlan)
-            raise
-        except BridgeError as exc:
-            return _error_result(exc)
+            runner = FlowRunner(self._call_entry, log=self._log)
+            try:
+                # 内部一律按「带输出」跑：报告要留给 get_run_report 读回，
+                # 不传输出的那一份只在返回前裁掉，不然重跑一次才能看到结果。
+                report = await runner.run(flow, args, include_outputs=True)
+            except asyncio.CancelledError:
+                # 被取消时先把已跑部分存进当前角色桶再重抛，避免取消即丢、连 run_id 都没有。
+                partial = runner.partial
+                if partial is not None:
+                    run_id = uuid.uuid4().hex[:12]
+                    partial["run_id"] = run_id
+                    self._remember_report(run_id, partial, lanlan)
+                raise
+            except BridgeError as exc:
+                return _error_result(exc)
 
-        run_id = uuid.uuid4().hex[:12]
-        report["run_id"] = run_id
-        self._remember_report(run_id, report, lanlan)
+            run_id = uuid.uuid4().hex[:12]
+            report["run_id"] = run_id
+            self._remember_report(run_id, report, lanlan)
+        finally:
+            self._in_flight.discard(key)
 
         # 返回给调用方的永远是有界视图：三步骤各 2MiB 的完整报告塞不进宿主的
         # 4.7MB 控制通道，超了整份回复会被换成 RESULT_TOO_LARGE，等于什么都读不到。

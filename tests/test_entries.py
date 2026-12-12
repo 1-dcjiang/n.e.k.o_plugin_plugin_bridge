@@ -62,6 +62,7 @@ def _plugin(lanlan: str | None, plugins: _FakePlugins | None = None) -> PluginBr
     plugin.ctx = _Ctx(lanlan)
     plugin._reports = {}
     plugin._present_cache = {}
+    plugin._in_flight = set()
     plugin._cache = None
     plugin.plugins = plugins or _FakePlugins()
     plugin.logger = _Logger()
@@ -170,3 +171,49 @@ def test_integer_normalization() -> None:
     assert plugin._as_int(7, 1) == 7
     assert plugin._as_int("x", 1) == 1
     assert plugin._as_int(None, 1) == 1
+
+
+class _YieldPlugins(_FakePlugins):
+    """call_entry 先让出事件循环，让并发的第二个任务能进入入口检查。"""
+
+    async def call_entry(self, ref: str, params: dict[str, Any], timeout: float = 10.0) -> Any:
+        await asyncio.sleep(0)
+        self.call_calls.append((ref, dict(params)))
+        return Ok({"echo": params})
+
+
+def test_run_flow_rejected_when_in_flight() -> None:
+    plugins = _FakePlugins()
+    plugin = _plugin("lanlan_A", plugins)
+    _patch_flow(plugin)
+    plugin._in_flight.add(("lanlan_a", "demo"))
+
+    result = asyncio.run(plugin.run_flow(flow_id="demo"))
+    assert isinstance(result, Err)
+    assert result.error.code == "FLOW_IN_FLIGHT"
+    # 已在跑时不重复调用目标入口。
+    assert plugins.call_calls == []
+    # 预存的标记不被这次拒绝误清掉。
+    assert ("lanlan_a", "demo") in plugin._in_flight
+
+
+def test_concurrent_run_flow_only_one_runs() -> None:
+    plugins = _YieldPlugins()
+    plugin = _plugin("lanlan_A", plugins)
+    _patch_flow(plugin)
+
+    async def _two() -> tuple[Any, Any]:
+        return await asyncio.gather(
+            plugin.run_flow(flow_id="demo"), plugin.run_flow(flow_id="demo")
+        )
+
+    first, second = asyncio.run(_two())
+    oks = [r for r in (first, second) if isinstance(r, Ok)]
+    errs = [r for r in (first, second) if isinstance(r, Err)]
+    assert len(oks) == 1
+    assert len(errs) == 1
+    assert errs[0].error.code == "FLOW_IN_FLIGHT"
+    # 带写操作的步骤只执行一遍。
+    assert len(plugins.call_calls) == 1
+    # 一轮结束后标记释放，下一轮可以再跑。
+    assert plugin._in_flight == set()
