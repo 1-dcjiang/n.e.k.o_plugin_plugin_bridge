@@ -325,14 +325,23 @@ class PluginBridgePlugin(NekoPluginBase):
         if report.get("ok"):
             return Ok(visible)
         error = report.get("error") or {}
+        # 失败原因要带到 code 上：整轮 deadline 耗尽 / 被取消时未必有步骤级 error，
+        # 不能一律压成通用 STEP_FAILED，否则模型看不到「为什么没跑完」。
+        if report.get("cancelled"):
+            code = "RUN_CANCELLED"
+            reason = "流程被取消：已跑完的部分已存入报告"
+        elif report.get("deadline_exceeded"):
+            code = "DEADLINE_EXCEEDED"
+            reason = "流程未跑完：达到整轮 deadline，剩余步骤跳过"
+        else:
+            code = str(error.get("code") or "STEP_FAILED")
+            reason = error.get("message") or f"流程 {flow.id!r} 失败"
         # 失败时宿主只格式化 error.message，看不到 details 里的报告；而宿主会从头截断过长的消息，
         # 所以 run_id 放在最前面，保证被截之后仍在。
         return Err(
             SdkError(
-                f"[run_id={run_id}] "
-                + (error.get("message") or f"流程 {flow.id!r} 失败")
-                + "（用 get_run_report 读回这次报告）",
-                code=str(error.get("code") or "STEP_FAILED"),
+                f"[run_id={run_id}] {reason}（用 get_run_report 读回这次报告）",
+                code=code,
                 details=visible,
             )
         )

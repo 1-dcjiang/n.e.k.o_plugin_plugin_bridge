@@ -242,10 +242,19 @@ class FlowRunner:
                         # 这样「按条数各调一次」在失败时也成立。
                         failures.append({"index": index, "entry": step.entries[0], "error": exc.to_dict()})
                         values.append(None)
+                # 预算耗尽的标记要写进记录：哪怕已有失败项、随后抛 StepFailed，
+                # 也不能把「剩余项没调用」这件事丢掉，否则整轮 ok 可能仍被当成成功。
+                if deadline_exhausted:
+                    record["deadline_exhausted"] = True
                 if failures:
                     raise StepFailed(
-                        f"步骤 {step.id!r} 有 {len(failures)}/{len(items)} 条失败",
-                        details={"step": step.id, "failed_items": failures},
+                        f"步骤 {step.id!r} 有 {len(failures)}/{len(items)} 条失败"
+                        + ("，其余项因整轮预算耗尽未调用" if deadline_exhausted else ""),
+                        details={
+                            "step": step.id,
+                            "failed_items": failures,
+                            "not_invoked": len(items) - record["attempts"],
+                        },
                     )
                 out: Any = values
             else:
@@ -253,9 +262,16 @@ class FlowRunner:
                 if not step.multi and len(step.entries) == 1:
                     # 字符串单目标保持原来的错误语义：宿主/上游的报错原样上抛，不再包一层
                     remaining = deadline - time.perf_counter()
-                    record["attempts"] += 1
-                    out = await self._call_ref(step, step.entries[0], params, remaining)
-                    record["completed"] += 1
+                    if remaining <= 0:
+                        # 预算已耗尽：不能再发 timeout=0 的调用（SDK 会判 InvalidArgument），
+                        # 这一步按未执行记，整轮由 run 层标 deadline_exceeded。
+                        deadline_exhausted = True
+                        record["deadline_exhausted"] = True
+                        out = None
+                    else:
+                        record["attempts"] += 1
+                        out = await self._call_ref(step, step.entries[0], params, remaining)
+                        record["completed"] += 1
                 else:
                     # 数组形态（哪怕只有一个元素）一律返回结果数组，与 docs/flows.md 的约定一致
                     values = []
@@ -274,17 +290,30 @@ class FlowRunner:
                             # 不因为前一个失败就不调后面那个。
                             failures.append({"entry": ref, "error": exc.to_dict()})
                             values.append(None)
+                    if deadline_exhausted:
+                        record["deadline_exhausted"] = True
                     if failures:
                         raise StepFailed(
-                            f"步骤 {step.id!r} 的 {len(failures)}/{len(step.entries)} 个目标失败",
-                            details={"step": step.id, "failed_targets": failures},
+                            f"步骤 {step.id!r} 的 {len(failures)}/{len(step.entries)} 个目标失败"
+                            + ("，其余目标因整轮预算耗尽未调用" if deadline_exhausted else ""),
+                            details={
+                                "step": step.id,
+                                "failed_targets": failures,
+                                "not_invoked": len(step.entries) - record["attempts"],
+                            },
                         )
                     out = values
-            truncated = _truncate_output(out)
-            # scope 给下游模板的是完整值：截断只作用于存进报告缓存的那份，
-            # 不能把带「…[已截断]」的半截文本或假对象当真数据交给下一个插件。
-            scope["steps"][step.id] = {"out": out, "ok": True}
-            record["out"] = truncated
+            if deadline_exhausted and record["completed"] == 0:
+                # 整轮预算耗尽、这一步没有真正调用：输出不可用，下游引用按失败处理，
+                # 不能把 None 当成成功结果交给下一个插件。
+                scope["steps"][step.id] = {"out": None, "ok": False}
+                record["out"] = None
+            else:
+                truncated = _truncate_output(out)
+                # scope 给下游模板的是完整值：截断只作用于存进报告缓存的那份，
+                # 不能把带「…[已截断]」的半截文本或假对象当真数据交给下一个插件。
+                scope["steps"][step.id] = {"out": out, "ok": True}
+                record["out"] = truncated
             if deadline_exhausted:
                 record["deadline_exhausted"] = True
         except BridgeError as exc:
@@ -434,6 +463,7 @@ _RECORD_FIELDS = (
     "completed",
     "preview",
     "skipped_reason",
+    "deadline_exhausted",
 )
 
 #: 一条错误记录在视图里最多留多少字符的 message。
@@ -563,7 +593,15 @@ def bounded_report(
 
     view = {
         key: report[key]
-        for key in ("flow", "ok", "run_id", "duration_ms", "failed_steps")
+        for key in (
+            "flow",
+            "ok",
+            "run_id",
+            "duration_ms",
+            "failed_steps",
+            "deadline_exceeded",
+            "cancelled",
+        )
         if key in report
     }
     if report.get("error"):

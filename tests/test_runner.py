@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from plugin.plugins.plugin_bridge.bridge import flows, runner
 from plugin.plugins.plugin_bridge.bridge.errors import FlowArgsError, StepFailed
@@ -447,3 +449,79 @@ params = { text = "{{steps.fetch.out}}" }
     cached = report["steps"][0]["out"]
     assert isinstance(cached, str)
     assert "单步输出已截断" in cached
+
+
+def test_deadline_with_existing_failure_keeps_exhaustion_marker() -> None:
+    """M3：已有失败项时被 deadline 截掉剩余项，耗尽标记不能丢，失败详情带未调用项数。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+items = []
+[[flows.demo.steps]]
+id = "send"
+entry = "a:push"
+each = "{{args.items}}"
+on_error = "continue"
+"""
+    )
+    import asyncio
+
+    class _FailThenSlow:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            self.calls.append(ref)
+            await asyncio.sleep(0.03)
+            if len(self.calls) == 1:
+                raise StepFailed("boom", details={})
+            return {"ok": True}
+
+    fake = _FailThenSlow()
+    runner_obj = runner.FlowRunner(fake, total_timeout=0.05, deadline_guard=0.0)
+    report = asyncio.run(runner_obj.run(flow, {"items": [1, 2, 3]}, include_outputs=True))
+
+    record = report["steps"][0]
+    assert record["status"] == "error"
+    assert record.get("deadline_exhausted") is True
+    assert report["deadline_exceeded"] is True
+    assert report["ok"] is False
+    # 3 项里只发了 2 次，未调用的 1 项要进失败详情。
+    assert record["error"]["details"]["not_invoked"] == 1
+    # 有界视图要把耗尽标记透出来。
+    view = runner.bounded_report(report, include_outputs=True)
+    assert view["steps"][0]["deadline_exhausted"] is True
+    assert view["deadline_exceeded"] is True
+
+
+def test_single_target_exhausted_does_not_send_zero_timeout() -> None:
+    """M4：预算耗尽的单目标不再发 timeout=0 的调用，输出按不可用处理。"""
+    flow = _flow(
+        """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+"""
+    )
+    import asyncio
+    import time
+
+    class _Count:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(self, ref: str, params: dict[str, object], timeout: float) -> object:
+            self.calls += 1
+            return {"ok": True}
+
+    fake = _Count()
+    runner_obj = runner.FlowRunner(fake)
+    scope: dict[str, Any] = {"args": {}, "steps": {}}
+    record = asyncio.run(runner_obj._run_step(flow.steps[0], scope, time.perf_counter() - 1))
+
+    assert fake.calls == 0
+    assert record["deadline_exhausted"] is True
+    assert record["out"] is None
+    assert scope["steps"]["fetch"] == {"out": None, "ok": False}

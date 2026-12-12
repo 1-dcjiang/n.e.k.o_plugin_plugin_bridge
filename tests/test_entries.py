@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import plugin.plugins.plugin_bridge as bridge_mod
 import pytest
 from plugin.plugins.plugin_bridge import PluginBridgePlugin
-from plugin.plugins.plugin_bridge.bridge import flows
+from plugin.plugins.plugin_bridge.bridge import flows, runner
 from plugin.sdk.plugin import Err, Ok, SdkError
 
 FLOW_TEXT = """
@@ -61,12 +62,12 @@ class _FakePlugins:
 def _plugin(
     lanlan: str | None,
     plugins: _FakePlugins | None = None,
-    host_ctx: bool = False,
+    host_ctx: bool = True,
 ) -> PluginBridgePlugin:
     plugin = PluginBridgePlugin.__new__(PluginBridgePlugin)
     # 生产路径：基类把原始宿主上下文存 ``_host_ctx``，把包装层存 ``ctx``；
-    # 包装层不暴露 current_lanlan，取值优先走 ``_host_ctx``。host_ctx=False 时只塞 ctx，
-    # 兼容只测 ctx 回退路径的用例。
+    # 包装层不暴露 current_lanlan，取值优先走 ``_host_ctx``。默认按生产路径构造；
+    # 只有专测 ctx 回退兼容的用例才显式传 host_ctx=False。
     plugin._host_ctx = _Ctx(lanlan) if host_ctx else None
     plugin.ctx = _Ctx(None) if host_ctx else _Ctx(lanlan)
     plugin._reports = {}
@@ -113,7 +114,8 @@ def test_report_isolated_by_role() -> None:
     run_id_a = run_a.value["run_id"]
 
     # 换成 B 角色：A 的报告不可见，错误里也不能回显 A 的 run_id。
-    plugin.ctx = _Ctx("lanlan_B")
+    plugin._host_ctx = _Ctx("lanlan_B")
+    plugin.ctx = _Ctx(None)
     run_b = asyncio.run(plugin.run_flow(flow_id="demo"))
     assert isinstance(run_b, Ok)
     run_id_b = run_b.value["run_id"]
@@ -298,3 +300,57 @@ def test_run_flow_cancel_stores_partial_report() -> None:
     partial = next(iter(bucket.values()))
     assert partial["cancelled"] is True
     assert partial["run_id"]
+
+    # 读回的有界视图要透出 cancelled 标志，摘要能看出这是被取消的部分报告。
+    read = asyncio.run(plugin.get_run_report(run_id=partial["run_id"]))
+    assert isinstance(read, Ok), read
+    assert read.value["cancelled"] is True
+    assert "被取消" in read.value["summary"]
+
+
+def test_lanlan_read_fallback_from_ctx_when_no_host_ctx() -> None:
+    """回退兼容：没有 ``_host_ctx`` 时从包装层 ``ctx`` 取角色名。"""
+    plugin = _plugin("lanlan_A", host_ctx=False)
+    assert plugin._host_ctx is None
+    assert plugin._raw_host_lanlan() == "lanlan_A"
+
+
+def test_run_flow_deadline_exceeded_returns_dedicated_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M1：整轮 deadline 耗尽时视图透出标志、Err 给专门 code，摘要写未跑完。"""
+    two_step = """
+[flows.demo]
+[[flows.demo.steps]]
+id = "fetch"
+entry = "src:list"
+[[flows.demo.steps]]
+id = "notify"
+entry = "a:push"
+"""
+    book = flows.load_flows(two_step, source="flows.toml")
+    flow = next(iter(book.flows.values()))
+
+    class _SlowPlugins(_FakePlugins):
+        async def call_entry(self, ref: str, params: dict[str, Any], timeout: float = 10.0) -> Any:
+            await asyncio.sleep(0.03)
+            return Ok({"ok": True})
+
+    plugin = _plugin("lanlan_A", _SlowPlugins())
+    plugin._flow = lambda flow_id: (flow, book)  # type: ignore[method-assign]
+
+    # 执行器换成极小预算：第一步慢到超预算，后续步骤被整轮 deadline 跳过。
+    real_runner = runner.FlowRunner
+
+    def _factory(call_entry, log=None, **kwargs):
+        return real_runner(call_entry, log=log, total_timeout=0.02, deadline_guard=0.0)
+
+    monkeypatch.setattr(bridge_mod, "FlowRunner", _factory)
+
+    result = asyncio.run(plugin.run_flow(flow_id="demo"))
+    assert isinstance(result, Err), result
+    assert result.error.code == "DEADLINE_EXCEEDED"
+    visible = result.error.details
+    assert visible["deadline_exceeded"] is True
+    assert "未跑完" in visible["summary"]
+    notify = next(record for record in visible["steps"] if record["id"] == "notify")
+    assert notify["status"] == "skipped"
+    assert notify["skipped_reason"] == "deadline"

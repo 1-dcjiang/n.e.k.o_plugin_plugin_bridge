@@ -113,8 +113,8 @@ as = "item"                           # 可选，配 each 用，默认 item
 分段取——宿主的控制通道有 4.7MB 上限，超了整份回复会被换成 `RESULT_TOO_LARGE`，那样连
 `run_id` 都读不出来。
 
-`run_flow` 因 `on_error="stop"` 失败返回 `Err` 时，错误消息末尾带 `run_id`，同样可以读回：
-`Err.details` 是完整报告，`get_run_report` 是给模型看的入口（宿主失败分支只显示消息，
+`run_flow` 失败（`on_error="stop"`、整轮超出 deadline 或被取消）返回 `Err` 时，错误消息末尾带 `run_id`，同样可以读回：
+`Err.details` 是有界报告视图（完整报告只留在缓存里按段取），`get_run_report` 是给模型看的入口（宿主失败分支只显示消息，
 不读 `details`，所以 `run_id` 必须写在消息里）。
 
 `run_id` 超期或插件重启后返回 `REPORT_NOT_FOUND`，`details.kept` 列出还在的 `run_id`。

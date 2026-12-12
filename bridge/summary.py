@@ -205,6 +205,8 @@ def flow_summary(
 def _head_line(report: dict[str, Any], flow_id: Any, total: int, failed_count: int) -> str:
     """标题只放计数，失败 id 交给明细行——标题太长会先被宿主截掉。"""
     duration = report.get("duration_ms")
+    if report.get("cancelled"):
+        return f"流程 {flow_id} 被取消：部分步骤已跑完，用时 {duration}ms"
     if report.get("deadline_exceeded"):
         return f"流程 {flow_id} 未跑完：达到整轮 deadline，剩余步骤跳过，用时 {duration}ms"
     if not report.get("ok"):
@@ -230,6 +232,7 @@ def run_summary(report: dict[str, Any], *, run_id: str = "", hidden_outputs: boo
     steps = report.get("steps") or []
     failed = [record for record in steps if record.get("status") == "error"]
     skipped = [record for record in steps if record.get("status") == "skipped"]
+    cancelled = [record for record in steps if record.get("status") == "cancelled"]
     ok_all = [record for record in steps if record.get("status") == "ok"]
 
     failed_count = len(failed)
@@ -310,7 +313,12 @@ def run_summary(report: dict[str, Any], *, run_id: str = "", hidden_outputs: boo
                 break
 
     if skipped:
-        lines.append(f"跳过 {len(skipped)} 步：" + "、".join(str(record.get("id")) for record in skipped))
+        skipped_parts = [
+            f"{record.get('id')}（{_skip_reason(record)}）" for record in skipped
+        ]
+        lines.append(f"跳过 {len(skipped)} 步：" + "、".join(skipped_parts))
+    if cancelled:
+        lines.append("已取消：" + "、".join(str(record.get("id")) for record in cancelled))
 
     error = report.get("error") or {}
     if isinstance(error, dict) and error.get("message"):
@@ -614,6 +622,14 @@ def _step_line(step: dict[str, Any], *, param_limit: int = PARAM_PREVIEW) -> str
     return line + f" params={_json(params, param_limit)}"
 
 
+def _skip_reason(record: dict[str, Any]) -> str:
+    """跳过步骤的可读原因；未知 reason 给兜底文案，不回显裸字段名。"""
+    reason = record.get("skipped_reason")
+    if reason == "deadline":
+        return "达到整轮 deadline"
+    return "被跳过"
+
+
 def _record_line(record: dict[str, Any]) -> str:
     status = record.get("status")
     line = f"{record.get('id')} → {record.get('entry')}：{status}"
@@ -621,6 +637,8 @@ def _record_line(record: dict[str, Any]) -> str:
         line += f"，{record['duration_ms']}ms"
     if record.get("items") is not None:
         line += f"（{record['items']} 项，调用 {record.get('attempts')}/成功 {record.get('completed')}）"
+    if record.get("deadline_exhausted"):
+        line += "（部分完成：预算耗尽，剩余未调用）"
     error = record.get("error") or {}
     if isinstance(error, dict) and error.get("message"):
         line += f"；{error.get('code')}：{_clip(str(error.get('message')), 60)}"

@@ -20,7 +20,8 @@
     注意 `{{item.x}}` 只写在带 `each` 的步骤里，写在别处加载期就报错。
 - **失败策略**：`on_error = "stop"`（默认，失败即停，剩余步骤标 skipped）或 `"continue"`
   （记下错误继续，但该步输出不可用——后续读它会直接报错，不会拿空值凑成功）。
-  返回里 `ok` 只看整轮有没有被 stop 截断，具体哪几步失败了看 `failed_steps`。
+  返回里 `ok` 代表整轮跑完且没有失败、被取消或超出 deadline；哪几步失败看 `failed_steps`，
+  整轮被取消看 `cancelled`，超出 deadline 看 `deadline_exceeded`。
 - **超时收口**：单步 `timeout` 上限 60s（宿主跨插件调用的硬限制），超过会被夹到 60 并给一条校验告警；
   整轮预算是 600s（`run_flow` 这个入口自己声明的超时，不声明就会被宿主的默认 10s 掐断），
   各步 `timeout` 之和超过它时加载期给告警，请把流程拆短。整轮有一个 deadline：每一步只能分到
@@ -109,11 +110,13 @@ params = { text = "{{steps.fetch.out.text}}" }
 | `TEMPLATE_UNRESOLVED` | 模板引用取不到值，或引用了一个失败步骤的输出 |
 | `STEP_NOT_FOUND` | `describe_flow` / `get_run_report` 的 `step` 不在流程（或这次运行）里；`details.available` 列出步骤 id |
 | `STEP_FAILED` | 某步的 `call_entry` 失败，或对方返回了错误；`details.entry` 是那一步的入口 |
+| `DEADLINE_EXCEEDED` | 整轮超出 deadline，剩余步骤未调用；`details.deadline_exceeded` 为真，跳过的步骤标 `skipped` / `deadline` |
+| `RUN_CANCELLED` | 整轮被取消；`details.cancelled` 为真，已跑部分仍可凭 `run_id` 读回 |
 | `REPORT_NOT_FOUND` | `get_run_report` 的 `run_id` 不在当前角色缓存里（超了 10 次、插件重启过，或属于别的角色）；`details.kept` 只列当前角色还在的 |
 | `CONTEXT_MISSING` | 入口上下文缺少角色名等必要信息；拒绝落桶，不回填 unknown 占位 |
 | `FLOW_IN_FLIGHT` | 同一（角色, 流程）已有一轮在执行；不排队、不等待，直接返回，避免带写操作的步骤并发跑两遍造成重复副作用 |
 
-流程跑失败时 `run_flow` 返回 `Err`，`details` 里是完整报告（哪步成功、哪步跳过、耗时），不会只剩一句错误消息；
+流程跑失败时 `run_flow` 返回 `Err`，`details` 里是有界报告视图（哪步成功、哪步跳过、耗时；完整报告只留在缓存里按段取），不会只剩一句错误消息；
 失败消息以 `[run_id=xxx]` 开头——宿主会从头截断过长的消息，放在正文后面会被截掉；
 拿这个 `run_id` 就能用 `get_run_report` 读回同一份报告。
 
