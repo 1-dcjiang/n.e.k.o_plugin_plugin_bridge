@@ -11,7 +11,6 @@ import asyncio
 from typing import Any
 
 import pytest
-
 from plugin.plugins.plugin_bridge import PluginBridgePlugin
 from plugin.plugins.plugin_bridge.bridge import flows
 from plugin.sdk.plugin import Err, Ok, SdkError
