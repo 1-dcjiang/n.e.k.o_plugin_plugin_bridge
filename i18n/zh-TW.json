@@ -10,5 +10,7 @@
   "entries.draftFlow.name": "起草流程",
   "entries.draftFlow.description": "依照流程表規則校驗並暫存模型描述的流程草稿，給出與現有同名流程的新舊差異；此步不寫盤，確認後再用 save_flow 儲存。",
   "entries.saveFlow.name": "儲存流程",
-  "entries.saveFlow.description": "將當前角色暫存的草稿確認寫入 flows.toml；同名流程需顯式確認覆蓋，覆蓋前自動備份舊版本。"
+  "entries.saveFlow.description": "將當前角色暫存的草稿確認寫入 flows.toml；同名流程需顯式確認覆蓋，覆蓋前自動備份舊版本。",
+  "entries.deleteFlow.name": "刪除流程",
+  "entries.deleteFlow.description": "從 flows.toml 刪除一條流程；刪除前先備份舊版本，需顯式確認後才刪除。"
 }

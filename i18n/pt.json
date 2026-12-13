@@ -10,5 +10,7 @@
   "entries.draftFlow.name": "Rascunho de fluxo",
   "entries.draftFlow.description": "Valida o rascunho de fluxo conforme as regras e o armazena temporariamente, com o diff em relação a qualquer fluxo existente de mesmo nome; não grava em disco, salve com save_flow após confirmar.",
   "entries.saveFlow.name": "Salvar fluxo",
-  "entries.saveFlow.description": "Persiste o rascunho temporário da função atual no flows.toml; sobrescrever um fluxo de mesmo nome exige confirmação explícita, e a versão anterior é restaurada em backup antes."
+  "entries.saveFlow.description": "Persiste o rascunho temporário da função atual no flows.toml; sobrescrever um fluxo de mesmo nome exige confirmação explícita, e a versão anterior é restaurada em backup antes.",
+  "entries.deleteFlow.name": "Excluir fluxo",
+  "entries.deleteFlow.description": "Exclui um fluxo do flows.toml; a versão anterior é restaurada em backup antes, e a exclusão exige confirmação explícita."
 }

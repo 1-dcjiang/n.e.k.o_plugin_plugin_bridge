@@ -95,3 +95,9 @@ class FlowWriteFailed(BridgeError):
     """草稿落盘失败（读现有表、序列化或写文件出错）。"""
 
     code = "FLOW_WRITE_FAILED"
+
+
+class DeleteConfirmRequired(BridgeError):
+    """删除一条流程前未显式确认：拒绝删除，避免误删。"""
+
+    code = "DELETE_CONFIRM_REQUIRED"

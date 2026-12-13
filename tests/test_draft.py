@@ -213,3 +213,75 @@ def test_draft_isolated_by_role(tmp_path: Path) -> None:
     res = asyncio.run(plugin.save_flow(flow_id="demo"))
     assert isinstance(res, Err)
     assert res.error.code == "DRAFT_NOT_FOUND"
+
+
+def test_delete_missing_flow_not_found(tmp_path: Path) -> None:
+    plugin = _plugin("lanlan_A")
+    _point_at_tmp(plugin, tmp_path)
+
+    res = asyncio.run(plugin.delete_flow(flow_id="demo", confirm_delete=True))
+    assert isinstance(res, Err)
+    assert res.error.code == "FLOW_NOT_FOUND"
+    assert res.error.details["flow"] == "demo"
+
+
+def test_delete_unconfirmed_rejected(tmp_path: Path) -> None:
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    old_text = (
+        '[flows.demo]\nname = "旧"\n'
+        '[[flows.demo.steps]]\nid = "fetch"\nentry = "src:list"\n'
+    )
+    target.write_text(old_text, encoding="utf-8")
+
+    res = asyncio.run(plugin.delete_flow(flow_id="demo"))
+    assert isinstance(res, Err)
+    assert res.error.code == "DELETE_CONFIRM_REQUIRED"
+    # 未确认删除：磁盘仍是旧流程。
+    assert "旧" in target.read_text(encoding="utf-8-sig")
+
+
+def test_delete_confirmed_backs_up_old_and_keeps_others(tmp_path: Path) -> None:
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    target.write_text(
+        '[flows.demo]\nname = "旧"\n[[flows.demo.steps]]\nid = "fetch"\nentry = "src:list"\n\n'
+        '[flows.other]\nname = "别流程"\n[[flows.other.steps]]\nid = "ping"\nentry = "x:ping"\n',
+        encoding="utf-8",
+    )
+
+    res = asyncio.run(plugin.delete_flow(flow_id="demo", confirm_delete=True))
+    assert isinstance(res, Ok), res
+    body = res.value
+    assert body["deleted"] is True
+    assert body["backup"]
+
+    backups = sorted((tmp_path / "backups").glob("flows.*.toml"))
+    assert backups and "旧" in backups[0].read_text(encoding="utf-8-sig")
+
+    book = flows.load_flows_file(target)
+    assert set(book.flows) == {"other"}
+    # 删除后该条草稿一并清掉。
+    assert "demo" not in plugin._draft_bucket("lanlan_A")
+
+
+def test_delete_atomic_write_failure_leaves_old_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    old_text = (
+        '[flows.demo]\nname = "旧"\n'
+        '[[flows.demo.steps]]\nid = "fetch"\nentry = "src:list"\n'
+    )
+    target.write_text(old_text, encoding="utf-8")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(draft, "atomic_write", _boom)
+
+    res = asyncio.run(plugin.delete_flow(flow_id="demo", confirm_delete=True))
+    assert isinstance(res, Err)
+    assert res.error.code == "FLOW_WRITE_FAILED"
+    # 旧文件没坏，目录里也没有残留临时文件。
+    assert target.read_text(encoding="utf-8-sig") == old_text
+    assert list(tmp_path.glob("*.tmp.*")) == []

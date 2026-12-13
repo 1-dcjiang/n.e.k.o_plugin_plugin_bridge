@@ -16,7 +16,7 @@ from plugin.plugins.plugin_bridge import PluginBridgePlugin
 from plugin.plugins.plugin_bridge.bridge import flows
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRIES = {"list_flows", "describe_flow", "run_flow", "get_run_report", "draft_flow", "save_flow"}
+ENTRIES = {"list_flows", "describe_flow", "run_flow", "get_run_report", "draft_flow", "save_flow", "delete_flow"}
 
 
 def test_plugin_manifest_ids() -> None:
@@ -24,7 +24,7 @@ def test_plugin_manifest_ids() -> None:
         data = tomllib.load(fh)
     plugin = data["plugin"]
     assert plugin["id"] == "plugin_bridge"
-    assert plugin["version"] == "0.1.5"
+    assert plugin["version"] == "0.1.6"
     assert plugin["entry"] == "plugin.plugins.plugin_bridge:PluginBridgePlugin"
 
 
@@ -39,7 +39,7 @@ def test_i18n_locales_have_equal_keys() -> None:
     files = sorted((ROOT / "i18n").glob("*.json"))
     assert len(files) == 8
     ref = set(json.loads(files[0].read_text(encoding="utf-8")).keys())
-    assert len(ref) == 12  # 6 入口 × (name, description)
+    assert len(ref) == 14  # 7 入口 × (name, description)
     for f in files:
         keys = set(json.loads(f.read_text(encoding="utf-8")).keys())
         assert keys == ref, f.name

@@ -124,3 +124,13 @@ def save_flow_draft(
     flows = book.setdefault("flows", {})
     flows[flow_id] = draft
     atomic_write(target, tomli_w.dumps(book))
+
+
+def remove_flow_draft(target: Path, flow_id: str, existing_text: str | None) -> None:
+    """从现有流程表删除这一条并原子落盘；其余流程原样保留。"""
+    book: dict[str, Any] = {}
+    if existing_text and existing_text.strip():
+        book = tomllib.loads(existing_text)
+    flows = book.setdefault("flows", {})
+    flows.pop(flow_id, None)
+    atomic_write(target, tomli_w.dumps(book))

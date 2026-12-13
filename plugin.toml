@@ -2,7 +2,7 @@
 id = "plugin_bridge"
 name = "插件桥"
 type = "plugin"
-version = "0.1.5"
+version = "0.1.6"
 entry = "plugin.plugins.plugin_bridge:PluginBridgePlugin"
 
 description = """
@@ -10,9 +10,9 @@ description = """
 适合你已经想清楚固定流程的场景：取数据 → 处理 → 通知，或者一次把同一份内容同时投给几个插件。
 它不做自动路由、不订阅别的插件的完成事件、不从输出里猜下一跳，也不接管对话——
 跨插件调用仍然是一次一次显式的 call_entry，桥只负责顺序、参数绑定和失败策略。
-0.1.5 提供六个入口：list_flows（看有哪些流程）、describe_flow（看某条流程的每一步）、
+0.1.6 提供七个入口：list_flows（看有哪些流程）、describe_flow（看某条流程的每一步）、
 run_flow（执行）、get_run_report（按 run_id 读回那次运行的报告）、draft_flow（起草暂存草稿并给新旧差异）、
-save_flow（确认后把草稿落盘到 flows.toml，同名先备份再覆盖）。同一（角色, 流程）
+save_flow（确认后把草稿落盘到 flows.toml，同名先备份再覆盖）、delete_flow（确认后删除一条流程，先备份旧版）。同一（角色, 流程）
 并发重复触发只跑一轮，重复请求直接返回「正在执行」，不排队、不等待。整轮有 deadline，
 预算耗尽的剩余步骤记为未跑完；被取消时落成带 cancelled 的部分报告。deadline 耗尽与被取消
 在报告视图里透出专门标志，错误码分别给 DEADLINE_EXCEEDED / RUN_CANCELLED，摘要区分

@@ -10,5 +10,7 @@
   "entries.draftFlow.name": "Borrador de flujo",
   "entries.draftFlow.description": "Valida el borrador de flujo según las reglas y lo guarda provisionalmente, con la diferencia frente a cualquier flujo existente del mismo nombre; no escribe en disco, guárdalo con save_flow tras confirmar.",
   "entries.saveFlow.name": "Guardar flujo",
-  "entries.saveFlow.description": "Persiste el borrador provisional del rol actual en flows.toml; sobrescribir un flujo del mismo nombre requiere confirmación explícita, y la versión anterior se respalda primero."
+  "entries.saveFlow.description": "Persiste el borrador provisional del rol actual en flows.toml; sobrescribir un flujo del mismo nombre requiere confirmación explícita, y la versión anterior se respalda primero.",
+  "entries.deleteFlow.name": "Eliminar flujo",
+  "entries.deleteFlow.description": "Elimina un flujo de flows.toml; la versión anterior se respalda primero y la eliminación requiere confirmación explícita."
 }

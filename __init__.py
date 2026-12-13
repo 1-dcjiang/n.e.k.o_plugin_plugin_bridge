@@ -29,6 +29,7 @@ from .bridge import draft
 from .bridge.errors import (
     BridgeError,
     ContextMissing,
+    DeleteConfirmRequired,
     DraftInvalid,
     DraftNotFound,
     FlowConfigError,
@@ -623,6 +624,79 @@ class PluginBridgePlugin(NekoPluginBase):
                 "backup": backup,
                 "path": str(target),
                 "summary": f"流程 {flow_id} 已保存" + ("（覆盖旧版本，已备份）" if old is not None else "（新流程）"),
+            }
+        )
+
+    @plugin_entry(
+        id="delete_flow",
+        name=tr("entries.deleteFlow.name", default="删除流程"),
+        description=tr(
+            "entries.deleteFlow.description",
+            default="从 flows.toml 删除一条流程；删除前先备份旧版本，需显式确认后才删除。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "flow_id": {"type": "string", "description": _FLOW_ID_DOC},
+                "confirm_delete": {
+                    "type": "boolean",
+                    "description": "确认删除；默认 false，未确认拒绝删除",
+                },
+            },
+            "required": ["flow_id"],
+        },
+        llm_result_fields=["summary"],
+    )
+    async def delete_flow(self, flow_id: str = "", confirm_delete: bool = False, **_):
+        lanlan = self._raw_host_lanlan()
+        if lanlan is None:
+            return _error_result(
+                ContextMissing("当前上下文缺少角色名，无法删除流程", details={"flow": flow_id})
+            )
+        flow_id = (flow_id or "").strip()
+        if not flow_id:
+            return _error_result(FlowNotFound("flow_id 不能为空", details={}))
+
+        book = self._book()
+        old = book.flows.get(flow_id)
+        if old is None:
+            return _error_result(
+                FlowNotFound(
+                    f"流程 {flow_id!r} 不存在",
+                    details={"flow": flow_id, "available": sorted(book.flows)},
+                )
+            )
+        if not confirm_delete:
+            return _error_result(
+                DeleteConfirmRequired(
+                    f"流程 {flow_id!r} 删除前需确认；带 confirm_delete=true 才会删除",
+                    details={"flow": flow_id},
+                )
+            )
+
+        target = self._user_flows_path()
+        existing_text = target.read_text(encoding="utf-8-sig") if target.is_file() else None
+        backup: str | None = None
+        try:
+            backup = draft.backup_existing(target, target.parent / "backups")
+            draft.remove_flow_draft(target, flow_id, existing_text)
+        except BridgeError as exc:
+            return _error_result(exc)
+        except (OSError, ValueError) as exc:
+            return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
+
+        self._draft_bucket(lanlan).pop(flow_id, None)
+        self._cache = None
+        remaining = sorted(self._book().flows)
+        return Ok(
+            {
+                "flow_id": flow_id,
+                "deleted": True,
+                "backup": backup,
+                "remaining": remaining,
+                "remaining_count": len(remaining),
+                "path": str(target),
+                "summary": f"流程 {flow_id} 已删除；剩余 {len(remaining)} 条流程",
             }
         )
 

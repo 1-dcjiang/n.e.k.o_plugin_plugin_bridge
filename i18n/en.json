@@ -10,5 +10,7 @@
   "entries.draftFlow.name": "Draft flow",
   "entries.draftFlow.description": "Validate a flow draft against the flow rules and stage it, with a before/after diff against any existing same-name flow; this does not write disk. Save it with save_flow after confirmation.",
   "entries.saveFlow.name": "Save flow",
-  "entries.saveFlow.description": "Persist the staged draft of the current role into flows.toml; an existing same-name flow needs explicit overwrite confirmation, and the previous version is backed up first."
+  "entries.saveFlow.description": "Persist the staged draft of the current role into flows.toml; an existing same-name flow needs explicit overwrite confirmation, and the previous version is backed up first.",
+  "entries.deleteFlow.name": "Delete flow",
+  "entries.deleteFlow.description": "Remove one flow from flows.toml; the previous version is backed up first, and deletion requires explicit confirmation."
 }

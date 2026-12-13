@@ -10,5 +10,7 @@
   "entries.draftFlow.name": "フローを下書き",
   "entries.draftFlow.description": "モデルが記述したフロー下書きをルールに沿って検証して一時保存し、同名の既存フローとの差分を提示。この段階ではファイルに書き込まず、確認後に save_flow で保存する。",
   "entries.saveFlow.name": "フローを保存",
-  "entries.saveFlow.description": "現在のロールが一時保存した下書きを flows.toml に確定保存する。同名フローの上書きには明示的な確認が必要で、上書き前に旧版を自動バックアップする。"
+  "entries.saveFlow.description": "現在のロールが一時保存した下書きを flows.toml に確定保存する。同名フローの上書きには明示的な確認が必要で、上書き前に旧版を自動バックアップする。",
+  "entries.deleteFlow.name": "フローを削除",
+  "entries.deleteFlow.description": "flows.toml から 1 件のフローを削除。削除前に旧版をバックアップし、明示的な確認後に削除します。"
 }
