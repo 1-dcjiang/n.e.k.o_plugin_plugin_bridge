@@ -149,6 +149,16 @@ def load_flows(text: str, *, source: str = "flows.toml") -> FlowBook:
     return FlowBook(flows=flows, source=source, warnings=tuple(warnings), exists=True)
 
 
+def parse_flow_dict(flow_id: str, raw: dict[str, Any]) -> Flow:
+    """把模型给的 JSON 草稿（单条流程）校验成不可变 :class:`Flow`。
+
+    复用与手写 TOML 完全相同的规则：未知字段、前向引用、timeout 收口、
+    模板根、args 声明、each/多目标互斥、id/alias 规则都在这里拒掉，
+    不另给一套宽松口径。
+    """
+    return _parse_flow(flow_id, raw, f"flows.{flow_id}")
+
+
 def load_flows_file(path: Path, *, source: str | None = None) -> FlowBook:
     """从磁盘读流程表（UTF-8，容忍 BOM）。"""
     try:

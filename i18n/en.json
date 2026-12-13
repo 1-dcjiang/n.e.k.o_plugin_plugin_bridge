@@ -6,5 +6,9 @@
   "entries.listFlows.description": "List the flows defined in flows.toml, whether their plugins are installed, and any validation warnings.",
   "entries.listFlows.name": "List flows",
   "entries.runFlow.description": "Run one fixed flow in the order written in flows.toml; every step's target entry comes from the flow file, never from routing.",
-  "entries.runFlow.name": "Run flow"
+  "entries.runFlow.name": "Run flow",
+  "entries.draftFlow.name": "Draft flow",
+  "entries.draftFlow.description": "Validate a flow draft against the flow rules and stage it, with a before/after diff against any existing same-name flow; this does not write disk. Save it with save_flow after confirmation.",
+  "entries.saveFlow.name": "Save flow",
+  "entries.saveFlow.description": "Persist the staged draft of the current role into flows.toml; an existing same-name flow needs explicit overwrite confirmation, and the previous version is backed up first."
 }

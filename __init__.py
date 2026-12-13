@@ -25,8 +25,20 @@ from typing import Any
 
 from plugin.sdk.plugin import Err, NekoPluginBase, Ok, SdkError, lifecycle, neko_plugin, plugin_entry, tr
 
-from .bridge.errors import BridgeError, ContextMissing, FlowInFlight, FlowNotFound, StepFailed
-from .bridge.flows import TOTAL_TIMEOUT, Flow, FlowBook, load_flows_file
+from .bridge import draft
+from .bridge.errors import (
+    BridgeError,
+    ContextMissing,
+    DraftInvalid,
+    DraftNotFound,
+    FlowConfigError,
+    FlowExists,
+    FlowInFlight,
+    FlowNotFound,
+    FlowWriteFailed,
+    StepFailed,
+)
+from .bridge.flows import TOTAL_TIMEOUT, Flow, FlowBook, load_flows_file, parse_flow_dict
 from .bridge.runner import FlowRunner, bounded_report
 from .bridge.summary import DEFAULT_PAGE, flow_summary, flows_summary, report_summary, run_summary
 
@@ -56,6 +68,8 @@ class PluginBridgePlugin(NekoPluginBase):
         self._present_cache: dict[str, tuple[float, bool]] = {}
         # 正在执行的 (角色, 流程) 标记：无等待、不排队；已在跑直接返回 FLOW_IN_FLIGHT。
         self._in_flight: set[tuple[str, str]] = set()
+        # 暂存草稿：归一化角色名 -> flow_id -> 校验通过的草稿 raw。只在进程内存，重启清空。
+        self._drafts: dict[str, dict[str, dict[str, Any]]] = {}
 
     @lifecycle(id="startup")
     async def on_startup(self, **_):
@@ -67,6 +81,7 @@ class PluginBridgePlugin(NekoPluginBase):
         self._reports.clear()
         self._present_cache.clear()
         self._in_flight.clear()
+        self._drafts.clear()
         self._cache = None
         self.logger.info("PluginBridge shutdown")
         return Ok({"status": "shutdown"})
@@ -462,6 +477,171 @@ class PluginBridgePlugin(NekoPluginBase):
         except BridgeError as exc:
             return _error_result(exc)
         return Ok(visible)
+
+    # ------------------------------------------------------------------ 起草 / 保存
+    def _draft_bucket(self, lanlan: str) -> dict[str, dict[str, Any]]:
+        return self._drafts.setdefault(self._lanlan_key(lanlan), {})
+
+    @plugin_entry(
+        id="draft_flow",
+        name=tr("entries.draftFlow.name", default="起草流程"),
+        description=tr(
+            "entries.draftFlow.description",
+            default="把模型描述的流程草稿按流程表规则校验并暂存，给出与现有同名流程的新旧差异；这一步不写盘，确认后再用 save_flow 保存。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "flow_id": {"type": "string", "description": _FLOW_ID_DOC},
+                "name": {"type": "string", "description": "流程展示名；不填用 flow_id"},
+                "description": {"type": "string", "description": "流程用途说明"},
+                "args": {"type": "object", "description": "流程参数默认值，键要与步骤模板里的 {{args.x}} 对应"},
+                "steps": {
+                    "type": "array",
+                    "description": "步骤数组；每步含 id / entry / params / timeout / on_error / each / as，写法与 flows.toml 一致",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["flow_id", "steps"],
+        },
+        llm_result_fields=["summary"],
+    )
+    async def draft_flow(
+        self,
+        flow_id: str = "",
+        name: str | None = None,
+        description: str | None = None,
+        args: dict[str, Any] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        **_,
+    ):
+        lanlan = self._raw_host_lanlan()
+        if lanlan is None:
+            return _error_result(
+                ContextMissing("当前上下文缺少角色名，无法起草流程", details={"flow": flow_id})
+            )
+        flow_id = (flow_id or "").strip()
+        if not flow_id:
+            return _error_result(FlowNotFound("flow_id 不能为空", details={}))
+
+        raw: dict[str, Any] = {"steps": steps or []}
+        if name is not None:
+            raw["name"] = name
+        if description is not None:
+            raw["description"] = description
+        if args is not None:
+            raw["args"] = args
+
+        try:
+            new = parse_flow_dict(flow_id, raw)
+        except FlowConfigError as exc:
+            return _error_result(DraftInvalid(exc.message, details=dict(exc.details)))
+        except BridgeError as exc:
+            return _error_result(exc)
+
+        book = self._book()
+        old = book.flows.get(flow_id)
+        diff = draft.diff_flow(old, new)
+        self._draft_bucket(lanlan)[flow_id] = raw
+
+        return Ok(
+            {
+                "flow_id": flow_id,
+                "is_new": diff["is_new"],
+                "diff": diff,
+                "warnings": list(new.warnings),
+                "summary": self._draft_summary(flow_id, diff, list(new.warnings)),
+            }
+        )
+
+    @plugin_entry(
+        id="save_flow",
+        name=tr("entries.saveFlow.name", default="保存流程"),
+        description=tr(
+            "entries.saveFlow.description",
+            default="把当前角色暂存的草稿确认落盘到 flows.toml；同名流程需显式确认覆盖，覆盖前自动备份旧版本。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "flow_id": {"type": "string", "description": _FLOW_ID_DOC},
+                "confirm_overwrite": {
+                    "type": "boolean",
+                    "description": "同名流程已存在时，是否确认覆盖；默认 false，未确认拒绝写盘",
+                },
+            },
+            "required": ["flow_id"],
+        },
+        llm_result_fields=["summary"],
+    )
+    async def save_flow(self, flow_id: str = "", confirm_overwrite: bool = False, **_):
+        lanlan = self._raw_host_lanlan()
+        if lanlan is None:
+            return _error_result(
+                ContextMissing("当前上下文缺少角色名，无法保存流程", details={"flow": flow_id})
+            )
+        flow_id = (flow_id or "").strip()
+        bucket = self._draft_bucket(lanlan)
+        raw = bucket.get(flow_id)
+        if raw is None:
+            return _error_result(
+                DraftNotFound(
+                    f"流程 {flow_id!r} 没有暂存草稿；先 draft_flow 起草，确认后再保存",
+                    details={"flow": flow_id},
+                )
+            )
+
+        book = self._book()
+        old = book.flows.get(flow_id)
+        if old is not None and not confirm_overwrite:
+            return _error_result(
+                FlowExists(
+                    f"流程 {flow_id!r} 已存在；确认覆盖需带 confirm_overwrite=true",
+                    details={"flow": flow_id},
+                )
+            )
+
+        target = self._user_flows_path()
+        existing_text = target.read_text(encoding="utf-8-sig") if target.is_file() else None
+        backup: str | None = None
+        try:
+            if old is not None:
+                backup = draft.backup_existing(target, target.parent / "backups")
+            draft.save_flow_draft(target, flow_id, raw, existing_text)
+        except BridgeError as exc:
+            return _error_result(exc)
+        except (OSError, ValueError) as exc:
+            return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
+
+        bucket.pop(flow_id, None)
+        self._cache = None
+        return Ok(
+            {
+                "flow_id": flow_id,
+                "saved": True,
+                "overwrite": old is not None,
+                "backup": backup,
+                "path": str(target),
+                "summary": f"流程 {flow_id} 已保存" + ("（覆盖旧版本，已备份）" if old is not None else "（新流程）"),
+            }
+        )
+
+    @staticmethod
+    def _draft_summary(flow_id: str, diff: dict[str, Any], warnings: list[str]) -> str:
+        if diff["is_new"]:
+            head = f"新流程 {flow_id}：{len(diff['steps_added'])} 步"
+        else:
+            parts = []
+            if diff["steps_added"]:
+                parts.append(f"新增 {len(diff['steps_added'])} 步")
+            if diff["steps_removed"]:
+                parts.append(f"删除 {len(diff['steps_removed'])} 步")
+            if diff["steps_changed"]:
+                parts.append(f"修改 {len(diff['steps_changed'])} 步")
+            head = f"流程 {flow_id} 变更：" + ("、".join(parts) or "无步骤差异")
+        if warnings:
+            head += "；告警 " + "；".join(warnings)
+        return head
 
     # ------------------------------------------------------------------ 宿主调用
     async def _call_entry(self, ref: str, params: dict[str, Any], timeout: float) -> Any:

@@ -1,9 +1,14 @@
 {
   "entries.describeFlow.description": "Expande cada etapa do fluxo: qual entrada é chamada, modelos de parâmetros, tempo limite e política de falha. Consulte antes de executar.",
   "entries.describeFlow.name": "Ver fluxo",
-  "entries.getRunReport.description": "Lê o relatório de uma execução pelo run_id sem rodar o fluxo de novo; dá para paginar ou pedir uma etapa com a saída completa.",   "entries.getRunReport.name": "Ler relatório da execução",
+  "entries.getRunReport.description": "Lê o relatório de uma execução pelo run_id sem rodar o fluxo de novo; dá para paginar ou pedir uma etapa com a saída completa.",
+  "entries.getRunReport.name": "Ler relatório da execução",
   "entries.listFlows.description": "Lista os fluxos do flows.toml, se os plugins dependentes estão instalados e os avisos de validação.",
   "entries.listFlows.name": "Listar fluxos",
   "entries.runFlow.description": "Executa um fluxo fixo na ordem do flows.toml; o destino de cada etapa vem do arquivo do fluxo, sem roteamento automático.",
-  "entries.runFlow.name": "Executar fluxo"
+  "entries.runFlow.name": "Executar fluxo",
+  "entries.draftFlow.name": "Rascunho de fluxo",
+  "entries.draftFlow.description": "Valida o rascunho de fluxo conforme as regras e o armazena temporariamente, com o diff em relação a qualquer fluxo existente de mesmo nome; não grava em disco, salve com save_flow após confirmar.",
+  "entries.saveFlow.name": "Salvar fluxo",
+  "entries.saveFlow.description": "Persiste o rascunho temporário da função atual no flows.toml; sobrescrever um fluxo de mesmo nome exige confirmação explícita, e a versão anterior é restaurada em backup antes."
 }

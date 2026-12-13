@@ -1,6 +1,6 @@
 """清单、i18n 与示例配置的一致性测试。
 
-保证 plugin.toml 的 id/entry 与代码里的插件类、四个入口方法对齐，八份语言包键集合
+保证 plugin.toml 的 id/entry 与代码里的插件类、六个入口方法对齐，八份语言包键集合
 一致，自带的 flows.example.toml 能被加载器无告警解析。
 """
 
@@ -16,7 +16,7 @@ from plugin.plugins.plugin_bridge import PluginBridgePlugin
 from plugin.plugins.plugin_bridge.bridge import flows
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRIES = {"list_flows", "describe_flow", "run_flow", "get_run_report"}
+ENTRIES = {"list_flows", "describe_flow", "run_flow", "get_run_report", "draft_flow", "save_flow"}
 
 
 def test_plugin_manifest_ids() -> None:
@@ -24,11 +24,11 @@ def test_plugin_manifest_ids() -> None:
         data = tomllib.load(fh)
     plugin = data["plugin"]
     assert plugin["id"] == "plugin_bridge"
-    assert plugin["version"] == "0.1.4"
+    assert plugin["version"] == "0.1.5"
     assert plugin["entry"] == "plugin.plugins.plugin_bridge:PluginBridgePlugin"
 
 
-def test_plugin_declares_four_entries() -> None:
+def test_plugin_declares_entries() -> None:
     for name in ENTRIES:
         method = getattr(PluginBridgePlugin, name, None)
         assert method is not None, name
@@ -39,7 +39,7 @@ def test_i18n_locales_have_equal_keys() -> None:
     files = sorted((ROOT / "i18n").glob("*.json"))
     assert len(files) == 8
     ref = set(json.loads(files[0].read_text(encoding="utf-8")).keys())
-    assert len(ref) == 8  # 4 入口 × (name, description)
+    assert len(ref) == 12  # 6 入口 × (name, description)
     for f in files:
         keys = set(json.loads(f.read_text(encoding="utf-8")).keys())
         assert keys == ref, f.name

@@ -71,3 +71,27 @@ class FlowInFlight(BridgeError):
     """同一 (角色, 流程) 已有一轮在执行：直接返回，不排队、不重复跑。"""
 
     code = "FLOW_IN_FLIGHT"
+
+
+class DraftInvalid(BridgeError):
+    """AI 起草的流程草稿不合规（字段/引用/超时/类型不通过）。"""
+
+    code = "DRAFT_INVALID"
+
+
+class DraftNotFound(BridgeError):
+    """保存时找不到对应的暂存草稿：还没起草，或草稿已被清掉。"""
+
+    code = "DRAFT_NOT_FOUND"
+
+
+class FlowExists(BridgeError):
+    """同名流程已存在，且未带确认覆盖标志。"""
+
+    code = "FLOW_EXISTS"
+
+
+class FlowWriteFailed(BridgeError):
+    """草稿落盘失败（读现有表、序列化或写文件出错）。"""
+
+    code = "FLOW_WRITE_FAILED"
