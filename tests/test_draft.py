@@ -30,8 +30,9 @@ class _Logger:
 
 
 class _Ctx:
-    def __init__(self, current_lanlan: str | None) -> None:
+    def __init__(self, current_lanlan: str | None, plugin_id: str = "plugin_bridge") -> None:
         self.current_lanlan = current_lanlan
+        self.plugin_id = plugin_id
 
 
 def _plugin(lanlan: str | None) -> PluginBridgePlugin:
@@ -285,3 +286,121 @@ def test_delete_atomic_write_failure_leaves_old_clean(tmp_path: Path, monkeypatc
     # 旧文件没坏，目录里也没有残留临时文件。
     assert target.read_text(encoding="utf-8-sig") == old_text
     assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_draft_self_entry_rejected(tmp_path: Path) -> None:
+    """流程不能调用本插件自己的入口：避免自删绕确认、嵌套 run_flow 死循环。"""
+    plugin = _plugin("lanlan_A")
+    _point_at_tmp(plugin, tmp_path)
+    raw = _raw()
+    raw["steps"][0]["entry"] = "plugin_bridge:delete_flow"
+
+    res = asyncio.run(
+        plugin.draft_flow(
+            flow_id="demo", name=raw["name"], description=raw["description"],
+            args=raw["args"], steps=raw["steps"],
+        )
+    )
+    assert isinstance(res, Err)
+    assert res.error.code == "DRAFT_INVALID"
+    assert res.error.details["entry"] == "plugin_bridge:delete_flow"
+
+
+def test_draft_null_param_rejected(tmp_path: Path) -> None:
+    """草稿里的 null 在起草阶段拒掉，不等到落盘序列化才炸。"""
+    plugin = _plugin("lanlan_A")
+    _point_at_tmp(plugin, tmp_path)
+    raw = _raw()
+    raw["steps"][0]["params"] = {"x": None}
+
+    res = asyncio.run(
+        plugin.draft_flow(
+            flow_id="demo", name=raw["name"], description=raw["description"],
+            args=raw["args"], steps=raw["steps"],
+        )
+    )
+    assert isinstance(res, Err)
+    assert res.error.code == "DRAFT_INVALID"
+
+
+def test_draft_broken_config_returns_stable_error(tmp_path: Path) -> None:
+    """流程表语法错误时，起草入口返回稳定错误码，不冒未捕获的 traceback。"""
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    target.write_text("[[[ not toml", encoding="utf-8")
+
+    res = asyncio.run(plugin.draft_flow(flow_id="demo", steps=[{"id": "f", "entry": "src:list"}]))
+    assert isinstance(res, Err)
+    assert res.error.code == "DRAFT_INVALID"
+
+
+def test_save_broken_config_returns_stable_error(tmp_path: Path) -> None:
+    """草稿已暂存、但现有流程表读坏时，保存入口返回稳定错误码，不冒未捕获异常。"""
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    target.write_text(
+        '[flows.other]\nname = "别流程"\n[[flows.other.steps]]\nid = "p"\nentry = "x:ping"\n',
+        encoding="utf-8",
+    )
+    asyncio.run(plugin.draft_flow(flow_id="demo", steps=[{"id": "f", "entry": "src:list"}]))
+    # 流程表随后被改坏：草稿仍在桶里，但读现有表会抛配置错误。
+    target.write_text("[[[ not toml", encoding="utf-8")
+
+    res = asyncio.run(plugin.save_flow(flow_id="demo", confirm_overwrite=True))
+    assert isinstance(res, Err)
+    assert res.error.code == "FLOW_CONFIG_INVALID"
+
+
+def test_draft_too_many_steps_rejected(tmp_path: Path) -> None:
+    steps = [{"id": f"s{i}", "entry": "src:list"} for i in range(flows.MAX_STEPS_PER_FLOW + 1)]
+    plugin = _plugin("lanlan_A")
+    _point_at_tmp(plugin, tmp_path)
+
+    res = asyncio.run(plugin.draft_flow(flow_id="demo", steps=steps))
+    assert isinstance(res, Err)
+    assert res.error.code == "DRAFT_INVALID"
+
+
+def test_save_keeps_bundled_flows_when_user_file_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """用户文件不存在时，合并基础取当前生效的包内流程表；其余流程不被盖掉。"""
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    bundled = tmp_path / "bundled.toml"
+    bundled.write_text(
+        '[flows.other]\nname = "别流程"\n'
+        '[[flows.other.steps]]\nid = "ping"\nentry = "x:ping"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(plugin, "_flows_path", lambda: (bundled, False))
+
+    asyncio.run(plugin.draft_flow(flow_id="demo", steps=[{"id": "f", "entry": "src:list"}]))
+    res = asyncio.run(plugin.save_flow(flow_id="demo", confirm_overwrite=True))
+    assert isinstance(res, Ok), res
+
+    book = flows.load_flows_file(target)
+    assert set(book.flows) == {"demo", "other"}
+
+
+def test_list_flows_exists_deduped(tmp_path: Path) -> None:
+    """列举时对去重后的插件并发查询，同一插件不因多个流程被重复 exists。"""
+    plugin = _plugin("lanlan_A")
+    target = _point_at_tmp(plugin, tmp_path)
+    target.write_text(
+        '[flows.a]\n[[flows.a.steps]]\nid = "f"\nentry = "src:list"\n'
+        '[flows.b]\n[[flows.b.steps]]\nid = "g"\nentry = "src:ping"\n',
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+
+    class _FakePlugins:
+        async def exists(self, plugin_id: str) -> Any:
+            calls.append(plugin_id)
+            return Ok(True)
+
+        async def call_entry(self, *args: Any, **kwargs: Any) -> Any:
+            return Ok({})
+
+    plugin.plugins = _FakePlugins()
+    res = asyncio.run(plugin.list_flows())
+    assert isinstance(res, Ok)
+    assert calls == ["src"]

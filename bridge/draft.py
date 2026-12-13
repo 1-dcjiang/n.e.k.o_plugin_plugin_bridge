@@ -108,29 +108,28 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def save_flow_draft(
-    target: Path,
-    flow_id: str,
-    draft: dict[str, Any],
-    existing_text: str | None,
-) -> None:
-    """把草稿增量合并进现有流程表并原子落盘。
+def _load_book(existing_text: str | None) -> dict[str, Any]:
+    book: dict[str, Any] = {}
+    if existing_text and existing_text.strip():
+        book = tomllib.loads(existing_text)
+    return book
+
+
+def serialize_flow(flow_id: str, draft: dict[str, Any], existing_text: str | None) -> str:
+    """把草稿增量合并进现有流程表，序列化成 TOML 文本（不落盘）。
 
     现有表读成 dict 后只覆盖 ``flows.<flow_id>`` 这一条，其余流程原样保留。
+    序列化失败（如含无法转成 TOML 的值）在这里抛，由入口层转稳定错误码。
     """
-    book: dict[str, Any] = {}
-    if existing_text and existing_text.strip():
-        book = tomllib.loads(existing_text)
+    book = _load_book(existing_text)
     flows = book.setdefault("flows", {})
     flows[flow_id] = draft
-    atomic_write(target, tomli_w.dumps(book))
+    return tomli_w.dumps(book)
 
 
-def remove_flow_draft(target: Path, flow_id: str, existing_text: str | None) -> None:
-    """从现有流程表删除这一条并原子落盘；其余流程原样保留。"""
-    book: dict[str, Any] = {}
-    if existing_text and existing_text.strip():
-        book = tomllib.loads(existing_text)
+def serialize_removal(flow_id: str, existing_text: str | None) -> str:
+    """从现有流程表删除这一条，序列化成 TOML 文本（不落盘）；其余流程原样保留。"""
+    book = _load_book(existing_text)
     flows = book.setdefault("flows", {})
     flows.pop(flow_id, None)
-    atomic_write(target, tomli_w.dumps(book))
+    return tomli_w.dumps(book)

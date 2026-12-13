@@ -24,7 +24,7 @@ def test_plugin_manifest_ids() -> None:
         data = tomllib.load(fh)
     plugin = data["plugin"]
     assert plugin["id"] == "plugin_bridge"
-    assert plugin["version"] == "0.1.6"
+    assert plugin["version"] == "0.1.7"
     assert plugin["entry"] == "plugin.plugins.plugin_bridge:PluginBridgePlugin"
 
 

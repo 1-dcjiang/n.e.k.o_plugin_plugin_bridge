@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from pathlib import Path
@@ -49,6 +50,10 @@ PLUGIN_ROOT = Path(__file__).resolve().parent
 MAX_KEPT_REPORTS = 10
 #: exists 成功结果的缓存时长（秒）：同一次列举内去重，跨列举短窗复用；失败结果不缓存。
 PRESENT_CACHE_TTL = 30.0
+#: 每个角色最多暂存几条草稿：避免反复起草把内存占满。
+MAX_DRAFTS_PER_ROLE = 32
+#: 单条草稿序列化后的字节上限（64 KiB）。
+MAX_DRAFT_BYTES = 64 * 1024
 
 _FLOW_ID_DOC = "流程 id，见 list_flows / describe_flow"
 _RUN_ID_DOC = "run_flow 返回的 run_id；用它可以在不重跑流程的前提下读回这次报告"
@@ -125,7 +130,23 @@ class PluginBridgePlugin(NekoPluginBase):
                 f"没有流程 {wanted!r}" if wanted else "flow_id 不能为空",
                 details={"flow": wanted, "available": sorted(book.flows)},
             )
+        self._assert_no_self_ref(flow)
         return flow, book
+
+    def _assert_no_self_ref(self, flow: Flow) -> None:
+        """拒绝流程调用本插件自己的入口：避免自删绕确认、嵌套 run_flow 死循环。"""
+        self_id = self.plugin_id
+        for ref in flow.entries:
+            target_id = ref.split(":", 1)[0].strip()
+            if target_id == self_id:
+                raise FlowConfigError(
+                    f"流程不能调用本插件自己的入口 {ref!r}",
+                    details={"flow": flow.id, "entry": ref},
+                )
+
+    @staticmethod
+    def _read_text(path: Path) -> str | None:
+        return path.read_text(encoding="utf-8-sig") if path.is_file() else None
 
     # ------------------------------------------------------------------ 查询
     @plugin_entry(
@@ -159,10 +180,14 @@ class PluginBridgePlugin(NekoPluginBase):
             book = self._book()
         except BridgeError as exc:
             return _error_result(exc)
+        # 去重后并发查询各插件是否安装，避免流程多、冷启动时一个个串行 exists。
+        all_pids = sorted({pid for flow in book.flows.values() for pid in flow.plugins})
+        present = await asyncio.gather(*(self._plugin_present(pid) for pid in all_pids))
+        present_map = dict(zip(all_pids, present))
         flows = []
         for flow in book.flows.values():
             payload = flow.to_public()
-            payload["plugins_present"] = {pid: await self._plugin_present(pid) for pid in flow.plugins}
+            payload["plugins_present"] = {pid: present_map[pid] for pid in flow.plugins}
             flows.append(payload)
         path, is_user = self._flows_path()
         user_path = self._user_flows_path()
@@ -535,15 +560,32 @@ class PluginBridgePlugin(NekoPluginBase):
 
         try:
             new = parse_flow_dict(flow_id, raw)
+            self._assert_no_self_ref(new)
+            book = self._book()
         except FlowConfigError as exc:
             return _error_result(DraftInvalid(exc.message, details=dict(exc.details)))
         except BridgeError as exc:
             return _error_result(exc)
 
-        book = self._book()
+        bucket = self._draft_bucket(lanlan)
+        if flow_id not in bucket and len(bucket) >= MAX_DRAFTS_PER_ROLE:
+            return _error_result(
+                DraftInvalid(
+                    f"每个角色最多暂存 {MAX_DRAFTS_PER_ROLE} 条草稿；先保存或删除旧草稿",
+                    details={"max": MAX_DRAFTS_PER_ROLE},
+                )
+            )
+        draft_bytes = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+        if draft_bytes > MAX_DRAFT_BYTES:
+            return _error_result(
+                DraftInvalid(
+                    f"草稿过大：序列化后 {draft_bytes} 字节，上限 {MAX_DRAFT_BYTES} 字节",
+                    details={"bytes": draft_bytes, "max": MAX_DRAFT_BYTES},
+                )
+            )
         old = book.flows.get(flow_id)
         diff = draft.diff_flow(old, new)
-        self._draft_bucket(lanlan)[flow_id] = raw
+        bucket[flow_id] = raw
 
         return Ok(
             {
@@ -551,7 +593,7 @@ class PluginBridgePlugin(NekoPluginBase):
                 "is_new": diff["is_new"],
                 "diff": diff,
                 "warnings": list(new.warnings),
-                "summary": self._draft_summary(flow_id, diff, list(new.warnings)),
+                "summary": self._draft_summary(flow_id, new, diff, list(new.warnings)),
             }
         )
 
@@ -592,7 +634,10 @@ class PluginBridgePlugin(NekoPluginBase):
                 )
             )
 
-        book = self._book()
+        try:
+            book = self._book()
+        except BridgeError as exc:
+            return _error_result(exc)
         old = book.flows.get(flow_id)
         if old is not None and not confirm_overwrite:
             return _error_result(
@@ -603,19 +648,30 @@ class PluginBridgePlugin(NekoPluginBase):
             )
 
         target = self._user_flows_path()
-        existing_text = target.read_text(encoding="utf-8-sig") if target.is_file() else None
+        # 合并基础取当前生效的那份文件（用户文件优先，否则包内自带）；
+        # 不能在用户文件不存在时拿空表当基础，否则包内其余流程会被用户文件盖掉。
+        eff_path, _ = self._flows_path()
+        existing_text = await asyncio.to_thread(self._read_text, eff_path)
         backup: str | None = None
         try:
-            if old is not None:
-                backup = draft.backup_existing(target, target.parent / "backups")
-            draft.save_flow_draft(target, flow_id, raw, existing_text)
+            # 先序列化成功，再备份、再落盘：序列化失败不该白白留下一份旧备份。
+            text = draft.serialize_flow(flow_id, raw, existing_text)
         except BridgeError as exc:
             return _error_result(exc)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
+            return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
+        try:
+            if old is not None:
+                backup = await asyncio.to_thread(draft.backup_existing, target, target.parent / "backups")
+            await asyncio.to_thread(draft.atomic_write, target, text)
+        except BridgeError as exc:
+            return _error_result(exc)
+        except (OSError, ValueError, TypeError) as exc:
             return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
 
         bucket.pop(flow_id, None)
         self._cache = None
+        backed_up = backup is not None
         return Ok(
             {
                 "flow_id": flow_id,
@@ -623,7 +679,10 @@ class PluginBridgePlugin(NekoPluginBase):
                 "overwrite": old is not None,
                 "backup": backup,
                 "path": str(target),
-                "summary": f"流程 {flow_id} 已保存" + ("（覆盖旧版本，已备份）" if old is not None else "（新流程）"),
+                "summary": (
+                    f"流程 {flow_id} 已保存"
+                    + ("（覆盖旧版本，已备份）" if old is not None and backed_up else "（新流程）")
+                ),
             }
         )
 
@@ -657,7 +716,10 @@ class PluginBridgePlugin(NekoPluginBase):
         if not flow_id:
             return _error_result(FlowNotFound("flow_id 不能为空", details={}))
 
-        book = self._book()
+        try:
+            book = self._book()
+        except BridgeError as exc:
+            return _error_result(exc)
         old = book.flows.get(flow_id)
         if old is None:
             return _error_result(
@@ -675,19 +737,28 @@ class PluginBridgePlugin(NekoPluginBase):
             )
 
         target = self._user_flows_path()
-        existing_text = target.read_text(encoding="utf-8-sig") if target.is_file() else None
+        eff_path, _ = self._flows_path()
+        existing_text = await asyncio.to_thread(self._read_text, eff_path)
         backup: str | None = None
         try:
-            backup = draft.backup_existing(target, target.parent / "backups")
-            draft.remove_flow_draft(target, flow_id, existing_text)
+            # 先序列化成功，再备份、再落盘；序列化失败不留旧备份。
+            text = draft.serialize_removal(flow_id, existing_text)
         except BridgeError as exc:
             return _error_result(exc)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
+            return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
+        try:
+            backup = await asyncio.to_thread(draft.backup_existing, target, target.parent / "backups")
+            await asyncio.to_thread(draft.atomic_write, target, text)
+        except BridgeError as exc:
+            return _error_result(exc)
+        except (OSError, ValueError, TypeError) as exc:
             return _error_result(FlowWriteFailed(f"流程表落盘失败：{exc}", details={"flow": flow_id}))
 
         self._draft_bucket(lanlan).pop(flow_id, None)
         self._cache = None
-        remaining = sorted(self._book().flows)
+        # 剩余清单用删除前的表快照推算，避免删成功后重读再抛、被误判成删除失败。
+        remaining = sorted(f for f in book.flows if f != flow_id)
         return Ok(
             {
                 "flow_id": flow_id,
@@ -701,9 +772,9 @@ class PluginBridgePlugin(NekoPluginBase):
         )
 
     @staticmethod
-    def _draft_summary(flow_id: str, diff: dict[str, Any], warnings: list[str]) -> str:
+    def _draft_summary(flow_id: str, new: Flow, diff: dict[str, Any], warnings: list[str]) -> str:
         if diff["is_new"]:
-            head = f"新流程 {flow_id}：{len(diff['steps_added'])} 步"
+            head = f"新流程 {flow_id}：{len(new.steps)} 步"
         else:
             parts = []
             if diff["steps_added"]:
@@ -713,9 +784,20 @@ class PluginBridgePlugin(NekoPluginBase):
             if diff["steps_changed"]:
                 parts.append(f"修改 {len(diff['steps_changed'])} 步")
             head = f"流程 {flow_id} 变更：" + ("、".join(parts) or "无步骤差异")
+        lines = [head]
+        # 摘要把每步调哪个入口、带什么参数列出来，不只给「新增几步」的计数，
+        # 方便对话内核对草稿；超出前 8 步的用 describe_flow 接着看。
+        for step in new.steps[:8]:
+            entry = step.entries[0] if not step.multi else " / ".join(step.entries)
+            params = json.dumps(step.params, ensure_ascii=False)
+            if len(params) > 60:
+                params = params[:60] + "…"
+            lines.append(f"· {step.id} → {entry}({params})")
+        if len(new.steps) > 8:
+            lines.append(f"… 其余 {len(new.steps) - 8} 步用 describe_flow 查看")
         if warnings:
-            head += "；告警 " + "；".join(warnings)
-        return head
+            lines.append("告警 " + "；".join(warnings))
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ 宿主调用
     async def _call_entry(self, ref: str, params: dict[str, Any], timeout: float) -> Any:

@@ -23,6 +23,9 @@ from .errors import BridgeError, FlowConfigError
 #: 单次跨插件调用的生效上限（宿主硬限制）。
 MAX_TIMEOUT = 60.0
 
+#: 单条流程最多允许多少步：避免草稿/配置无限放大步骤表。
+MAX_STEPS_PER_FLOW = 64
+
 #: 参数里整数的可传输范围：宿主用 ormsgpack 打包，未启用大整数透传。
 INT_MIN = -(2**63)
 INT_MAX = 2**64 - 1
@@ -199,6 +202,11 @@ def _parse_flow(flow_id: Any, raw: Any, location: str) -> Flow:
     raw_steps = raw.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps:
         _fail(f"{location}.steps", "至少要有一个 [[flows.<flow_id>.steps]]")
+    if len(raw_steps) > MAX_STEPS_PER_FLOW:
+        _fail(
+            f"{location}.steps",
+            f"单条流程最多 {MAX_STEPS_PER_FLOW} 步，拿到 {len(raw_steps)} 步；请拆成多条流程",
+        )
 
     warnings: list[str] = []
     steps: list[Step] = []
@@ -414,7 +422,11 @@ def _parse_timeout(raw: Any, location: str, warnings: list[str]) -> float:
 
 
 def _jsonish(value: Any, location: str) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None:
+        # TOML 没有 null，tomli_w 也无法序列化 None；模型草稿里的 null 在这里拒掉，
+        # 不等到落盘序列化才炸成未捕获的 TypeError。
+        _fail(location, "值不能为 null；省略该字段或给一个确定的默认值")
+    if isinstance(value, (str, int, float, bool)):
         # nan / inf 是合法 TOML 但不是合法 JSON 数值，传给宿主只会变成脏数据。
         if isinstance(value, float) and not math.isfinite(value):
             _fail(location, f"必须是有限数值，拿到 {value!r}")

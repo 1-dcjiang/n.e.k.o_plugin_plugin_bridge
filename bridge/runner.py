@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable
 
 from . import templating
 from .errors import BridgeError, FlowArgsError, StepFailed
-from .flows import TOTAL_TIMEOUT, Flow, Step
+from .flows import TOTAL_TIMEOUT, Flow, Step, _jsonish
 
 #: 宿主 call_entry 的签名：ref、params、timeout。
 CallEntry = Callable[[str, dict[str, Any], float], Awaitable[Any]]
@@ -35,6 +35,8 @@ MAX_EACH_ITEMS = 200
 DEADLINE_GUARD = 5.0
 #: 单步输出在内存里最多保留多少字符；超出截断并标注，完整内容不进缓存。
 MAX_SINGLE_OUTPUT = 256 * 1024
+#: 单次调用参数序列化后的字节上限：超大对象不进宿主编码阶段，直接在入口拒掉。
+MAX_ARGS_BYTES = 64 * 1024
 
 
 class FlowRunner:
@@ -173,6 +175,16 @@ class FlowRunner:
         for name, value in supplied.items():
             self._check_arg_type(flow, name, payload[name], value)
         payload.update(supplied)
+        # 调用侧参数同样走 JSON 化校验：超范围整数、null、非 JSON 值在这里拒，
+        # 不等到宿主 ormsgpack 编码才炸成笼统的 STEP_FAILED。
+        payload = _jsonish(payload, f"flows.{flow.id}.args")
+        args_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        if args_bytes > MAX_ARGS_BYTES:
+            raise FlowArgsError(
+                f"流程 {flow.id!r} 参数过大：序列化后 {args_bytes} 字节，"
+                f"上限 {MAX_ARGS_BYTES} 字节",
+                details={"flow": flow.id, "bytes": args_bytes, "max": MAX_ARGS_BYTES},
+            )
         return payload
 
     @staticmethod
@@ -221,6 +233,7 @@ class FlowRunner:
                 record["items"] = len(items)
                 values: list[Any] = []
                 failures: list[dict[str, Any]] = []
+                render_failed = 0
                 for index, item in enumerate(items):
                     # 每次调用前重算剩余预算：不能拿步骤开头那一次的旧值一直夹超时，
                     # 否则 each 几十项能把整轮 deadline 吃穿，最后由宿主硬掐断。
@@ -231,29 +244,43 @@ class FlowRunner:
                     local = dict(scope)
                     local[step.alias] = item
                     try:
-                        # 渲染也在逐项 try 里：某一项缺字段（{{item.title}}）只该让这一项失败，
-                        # 不能把后面还没跑的项一起带走。
+                        # 渲染单独 try：某一项缺字段（{{item.title}}）只让这一项失败，
+                        # 不计入实际发出的调用次数，也不算「未调用」。
                         params = templating.render(step.params, local)
+                    except BridgeError as exc:
+                        render_failed += 1
+                        failures.append(
+                            {"index": index, "entry": step.entries[0], "stage": "render", "error": exc.to_dict()}
+                        )
+                        values.append(None)
+                        continue
+                    try:
                         record["attempts"] += 1
                         values.append(await self._call_ref(step, step.entries[0], params, remaining))
                         record["completed"] += 1
                     except BridgeError as exc:
                         # 一条失败不影响其余条目：一条条都试过，再把整步判失败，
                         # 这样「按条数各调一次」在失败时也成立。
-                        failures.append({"index": index, "entry": step.entries[0], "error": exc.to_dict()})
+                        failures.append(
+                            {"index": index, "entry": step.entries[0], "stage": "call", "error": exc.to_dict()}
+                        )
                         values.append(None)
                 # 预算耗尽的标记要写进记录：哪怕已有失败项、随后抛 StepFailed，
                 # 也不能把「剩余项没调用」这件事丢掉，否则整轮 ok 可能仍被当成成功。
                 if deadline_exhausted:
                     record["deadline_exhausted"] = True
                 if failures:
+                    # not_invoked 只统计真正没发出调用的项（预算耗尽跳过）；
+                    # 渲染失败的项单列，不混进「未调用」。
+                    not_invoked = len(items) - record["attempts"] - render_failed
                     raise StepFailed(
                         f"步骤 {step.id!r} 有 {len(failures)}/{len(items)} 条失败"
                         + ("，其余项因整轮预算耗尽未调用" if deadline_exhausted else ""),
                         details={
                             "step": step.id,
                             "failed_items": failures,
-                            "not_invoked": len(items) - record["attempts"],
+                            "render_failed": render_failed,
+                            "not_invoked": not_invoked,
                         },
                     )
                 out: Any = values

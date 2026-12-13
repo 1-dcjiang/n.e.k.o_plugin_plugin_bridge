@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from plugin.plugins.plugin_bridge.bridge import flows, runner
-from plugin.plugins.plugin_bridge.bridge.errors import FlowArgsError, StepFailed
+from plugin.plugins.plugin_bridge.bridge.errors import FlowArgsError, FlowConfigError, StepFailed
 
 
 class FakeCall:
@@ -525,3 +525,89 @@ entry = "src:list"
     assert record["deadline_exhausted"] is True
     assert record["out"] is None
     assert scope["steps"]["fetch"] == {"out": None, "ok": False}
+
+
+def test_each_render_failure_separated_from_not_invoked() -> None:
+    """渲染失败的项单列 render_failed，不混进「未调用」的 not_invoked。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+items = []
+[[flows.demo.steps]]
+id = "send"
+entry = "a:push"
+each = "{{args.items}}"
+as = "row"
+params = { text = "{{row.title}}" }
+"""
+    )
+    import asyncio
+
+    fake = FakeCall({"a:push": {}})
+    report = asyncio.run(
+        runner.FlowRunner(fake).run(flow, {"items": [{"title": "t1"}, {}]})
+    )
+    record = report["steps"][0]
+    assert record["status"] == "error"
+    details = record["error"]["details"]
+    assert details["render_failed"] == 1
+    assert details["not_invoked"] == 0
+    # 渲染失败的项没有发出调用：只调了完整的那一项。
+    assert len(fake.calls) == 1
+    assert details["failed_items"][0]["stage"] == "render"
+
+
+def test_args_out_of_range_integer_rejected() -> None:
+    """调用侧超 u64/i64 的整数在编码前就被 JSON 化校验拒掉。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+limit = 20
+[[flows.demo.steps]]
+id = "first"
+entry = "a:x"
+"""
+    )
+    import asyncio
+
+    with pytest.raises(FlowConfigError):
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"limit": 2**64}))
+
+
+def test_args_null_value_rejected() -> None:
+    """调用侧传 null 被类型校验拒掉，不允许落到下游。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+limit = 20
+[[flows.demo.steps]]
+id = "first"
+entry = "a:x"
+"""
+    )
+    import asyncio
+
+    with pytest.raises(FlowArgsError):
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"limit": None}))
+
+
+def test_args_oversize_rejected() -> None:
+    """参数序列化后超过字节上限，在入口拒掉，不进宿主编码阶段。"""
+    flow = _flow(
+        """
+[flows.demo]
+[flows.demo.args]
+note = ""
+[[flows.demo.steps]]
+id = "first"
+entry = "a:x"
+"""
+    )
+    import asyncio
+
+    big = "x" * (runner.MAX_ARGS_BYTES + 1024)
+    with pytest.raises(FlowArgsError):
+        asyncio.run(runner.FlowRunner(FakeCall({})).run(flow, {"note": big}))

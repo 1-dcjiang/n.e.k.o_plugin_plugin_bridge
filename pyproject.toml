@@ -1,4 +1,6 @@
 [project]
 name = "plugin_bridge"
-version = "0.1.6"
-dependencies = []
+version = "0.1.7"
+dependencies = [
+  "tomli-w>=1.2.0",
+]
